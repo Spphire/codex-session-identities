@@ -12,9 +12,14 @@
     "0007-preserve-ephemeral-identity-forks.patch",
     "0008-thread-browser-reconnect.patch",
     "0009-independent-fork-identities.patch",
-    "0010-force-identity-cleanup.patch"
+    "0010-force-identity-cleanup.patch",
+    "0011-identity-encrypted-replay.patch",
+    "0012-browser-config-recovery.patch",
+    "0013-browser-session-registration.patch",
+    "0014-visible-context-handoff.patch",
+    "0015-persistent-attached-side-chats.patch"
   ],
-  "stage": "validated-windows-desktop",
-  "productionReady": true,
+  "stage": "persistent-attached-side-chats-validated-apricity",
+  "productionReady": false,
   "testFilter": "identity_auth_overrides_do_not_share_the_process_account_or_catalog"
 }

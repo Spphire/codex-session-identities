@@ -1,0 +1,221 @@
+diff --git a/codex-rs/app-server/src/request_processors/thread_identity.rs b/codex-rs/app-server/src/request_processors/thread_identity.rs
+--- a/codex-rs/app-server/src/request_processors/thread_identity.rs
++++ b/codex-rs/app-server/src/request_processors/thread_identity.rs
+@@ -717,6 +717,36 @@
+         Err(internal_error("forced cleanup did not converge; identity not verified; inspect remaining work"))
+     }
+ 
++    // Remove only the exact Desktop transient fallback. Explicit user/server
++    // disables and managed requirements stay authoritative. No grants or private
++    // browser pipe values are manufactured or copied from another chat.
++    async fn browser_repair_config(&self, current: &Config) -> Result<Option<Config>, JSONRPCErrorError> {
++        let mut changed = false;
++        let layers = current.config_layer_stack.all_layers_low_to_high().map(|layer| {
++            if !matches!(layer.name, codex_config::ConfigLayerSource::SessionFlags) || layer.disabled_reason.is_some() {
++                return layer.clone();
++            }
++            let mut value = layer.config.clone();
++            if let Some(servers) = value.get_mut("mcp_servers").and_then(toml::Value::as_table_mut) {
++                let fallback = servers.get("cua_repl").and_then(toml::Value::as_table).is_some_and(|server| {
++                    server.len() == 2 && server.get("enabled").and_then(toml::Value::as_bool) == Some(false)
++                        && server.get("command").and_then(toml::Value::as_str).is_some_and(|command|
++                            command.replace('\\', "/").rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("ChatGPT.exe")))
++                });
++                if fallback { servers.remove("cua_repl"); changed = true; }
++            }
++            codex_config::ConfigLayerEntry::new(layer.name.clone(), value)
++        }).collect();
++        if !changed { return Ok(None); }
++        let stack = codex_config::ConfigLayerStack::new(layers, current.config_layer_stack.requirements().clone(), current.config_layer_stack.requirements_toml().clone())
++            .map_err(|_| internal_error("cannot retain browser configuration layers"))?
++            .with_cloud_config_binding(current.config_layer_stack.cloud_config_binding().cloned())
++            .with_user_and_project_exec_policy_rules_ignored(current.config_layer_stack.ignore_user_and_project_exec_policy_rules());
++        let next = self.config_manager.load_latest_config_with_session_layers(&stack, &current.cwd).await
++            .map_err(|_| internal_error("cannot reload host browser configuration"))?;
++        Ok(Some(next))
++    }
++
+     pub(crate) async fn thread_browser(
+         &self,
+         params: ThreadIdentityReadParams,
+@@ -727,29 +757,49 @@
+         let _permit = self.acquire_thread_list_state_permit().await?;
+         let mut status = "unloaded";
+         if let Ok(thread) = self.thread_manager.get_thread(id).await {
+-            let config = thread.config().await;
+-            // Reuse the resolved Desktop configuration; never synthesize trust or grants.
+-            let configured = config.mcp_servers.get().iter().any(|(name, server)| {
+-                server.enabled && (name == "node_repl" || name == "cua_repl") &&
+-                match &server.transport {
+-                    codex_config::McpServerTransportConfig::Stdio { env: Some(env), .. } =>
+-                        env.get("BROWSER_USE_AVAILABLE_BACKENDS").is_some_and(|value|
+-                            value.split(',').any(|backend| backend.trim() == "iab")),
++            if matches!(thread.agent_status().await, AgentStatus::Running)
++                || matches!(self.thread_watch_manager.loaded_status_for_thread(&id.to_string()).await, ThreadStatus::Active { .. }) {
++                status = "busy";
++            } else {
++                let config = thread.config().await;
++                let (runtime, _) = thread.runtime_mcp_config_and_context(&config).await;
++                let servers = codex_mcp::configured_mcp_servers(&runtime);
++                let supports_browser = |server: &codex_config::McpServerConfig| server.enabled && match &server.transport {
++                    codex_config::McpServerTransportConfig::Stdio { env: Some(env), .. } => env.get("BROWSER_USE_AVAILABLE_BACKENDS").is_some_and(|value| value.split(',').any(|backend| backend.trim() == "iab"))
++                        && env.get("CUA_REPL_ENABLED_SURFACES").is_none_or(|value| value.split(',').any(|surface| surface.trim() == "browser")),
+                     _ => false,
++                };
++                let mut repaired = None;
++                status = if let Some(cua) = servers.get("cua_repl") {
++                    if supports_browser(cua) { "ready" } else if !cua.enabled {
++                        if let Some(next) = self.browser_repair_config(&config).await? {
++                            let (projected, _) = thread.runtime_mcp_config_and_context(&next).await;
++                            if codex_mcp::configured_mcp_servers(&projected).get("cua_repl").is_some_and(&supports_browser) {
++                                repaired = Some(next); "repairable"
++                            } else { "disabled" }
++                        } else { "disabled" }
++                    } else { "unconfigured" }
++                } else if servers.get("node_repl").is_some_and(&supports_browser) { "ready" } else { "unconfigured" };
++                if reload && (status == "ready" || status == "repairable") {
++                    let next = match repaired {
++                        Some(next) => next,
++                        None => self.config_manager.load_latest_config_with_session_layers(&config.config_layer_stack, &config.cwd).await
++                            .map_err(|_| internal_error("cannot reload browser configuration"))?,
++                    };
++                    // Keep the publication owner fence; preserve identity, model, history,
++                    // permissions and other session-static settings in core.
++                    match thread.refresh_browser_mcp_config(config, next).await {
++                        codex_core::ConfigRefreshOutcome::Published => {},
++                        _ => return Err(invalid_request("browser configuration changed or was rejected; diagnose again")),
++                    }
++                    thread.submit(codex_protocol::protocol::Op::RefreshMcpServers).await
++                        .map_err(|_| internal_error("browser reconnect submission failed"))?;
++                    status = "queued";
+                 }
+-            });
+-            status = if !configured { "unconfigured" }
+-                else if matches!(thread.agent_status().await, AgentStatus::Running)
+-                    || matches!(self.thread_watch_manager.loaded_status_for_thread(&id.to_string()).await, ThreadStatus::Active { .. })
+-                { "busy" } else { "ready" };
+-            if reload && status == "ready" {
+-                thread.submit(codex_protocol::protocol::Op::RefreshMcpServers).await
+-                    .map_err(|_| internal_error("browser reconnect submission failed"))?;
+-                status = "queued";
+             }
+         }
+         Ok(codex_app_server_protocol::ThreadBrowserResponse {
+-            thread_id: id.to_string(), revision: 1, status: status.to_string(),
++            thread_id: id.to_string(), revision: 2, status: status.to_string(),
+         })
+     }
+ }
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -1102,6 +1102,15 @@
+         .await
+     }
+ 
++    /// Publishes a host-validated browser configuration for one idle chat.
++    pub async fn refresh_browser_mcp_config(
++        &self,
++        expected_config: Arc<crate::config::Config>,
++        next_config: crate::config::Config,
++    ) -> ConfigRefreshOutcome {
++        Box::pin(self.session.refresh_browser_mcp_config(expected_config, next_config)).await
++    }
++
+     /// Refreshes this thread's Apps tools before returning their runtime state.
+     pub async fn refresh_codex_apps_tools(
+         &self,
+diff --git a/codex-rs/core/src/config/runtime_refresh.rs b/codex-rs/core/src/config/runtime_refresh.rs
+--- a/codex-rs/core/src/config/runtime_refresh.rs
++++ b/codex-rs/core/src/config/runtime_refresh.rs
+@@ -24,6 +24,7 @@
+ pub(crate) enum RuntimeConfigRefresh {
+     User,
+     Mcp,
++    Browser,
+     UserFiles,
+ }
+ 
+@@ -44,6 +45,7 @@
+             RuntimeConfigRefresh::User | RuntimeConfigRefresh::UserFiles => self
+                 .config_layer_stack
+                 .with_user_layer_from(&incoming.config_layer_stack),
++            RuntimeConfigRefresh::Browser => incoming.config_layer_stack.clone(),
+             RuntimeConfigRefresh::Mcp => Self::layer_stack_preserving_session(
+                 &self.config_layer_stack,
+                 &incoming.config_layer_stack,
+@@ -163,7 +165,7 @@
+         if matches!(scope, RuntimeConfigRefresh::User) {
+             config.active_project = incoming.active_project.clone();
+         }
+-        if !matches!(scope, RuntimeConfigRefresh::Mcp) {
++        if !matches!(scope, RuntimeConfigRefresh::Mcp | RuntimeConfigRefresh::Browser) {
+             config.tool_suggest = resolve_tool_suggest_config_from_layer_stack(&layers);
+         }
+         config.config_layer_stack = layers;
+diff --git a/codex-rs/core/src/config/runtime_refresh_tests.rs b/codex-rs/core/src/config/runtime_refresh_tests.rs
+--- a/codex-rs/core/src/config/runtime_refresh_tests.rs
++++ b/codex-rs/core/src/config/runtime_refresh_tests.rs
+@@ -160,7 +160,7 @@
+                 layered_config(&base, command, "", "", "").await,
+                 layered_config(&base, "", url, "", "").await,
+             ),
+-            RuntimeConfigRefresh::UserFiles => unreachable!(),
++            RuntimeConfigRefresh::UserFiles | RuntimeConfigRefresh::Browser => unreachable!(),
+         };
+         let refreshed = current.resolve_runtime_refresh(&incoming, scope).unwrap();
+         assert_eq!(refreshed.mcp_servers.get(), incoming.mcp_servers.get());
+diff --git a/codex-rs/core/src/session/config_refresh.rs b/codex-rs/core/src/session/config_refresh.rs
+--- a/codex-rs/core/src/session/config_refresh.rs
++++ b/codex-rs/core/src/session/config_refresh.rs
+@@ -46,6 +46,14 @@
+             .await
+     }
+ 
++    pub(crate) async fn refresh_browser_mcp_config(
++        &self,
++        expected_config: Arc<Config>,
++        next_config: Config,
++    ) -> ConfigRefreshOutcome {
++        self.refresh_config(expected_config, next_config, RuntimeConfigRefresh::Browser).await
++    }
++
+     pub(super) async fn refresh_config(
+         &self,
+         expected_config: Arc<Config>,
+@@ -57,7 +65,7 @@
+                 Ok(config) => (config, ConfigRefreshOutcome::Published, None),
+                 Err(error) => {
+                     let mut config = expected_config.as_ref().clone();
+-                    if matches!(scope, RuntimeConfigRefresh::Mcp) {
++                    if matches!(scope, RuntimeConfigRefresh::Mcp | RuntimeConfigRefresh::Browser) {
+                         // The host-resolved map already carries fresh requirements and
+                         // preserved session overrides. Keep ordinary-server revocations even
+                         // when retained layers make the enterprise merge invalid.
+@@ -105,7 +113,7 @@
+             }
+         }
+         let mut config = Arc::new(config);
+-        let notify_contributors = !matches!(scope, RuntimeConfigRefresh::Mcp)
++        let notify_contributors = !matches!(scope, RuntimeConfigRefresh::Mcp | RuntimeConfigRefresh::Browser)
+             && !self.services.extensions.config_contributors().is_empty();
+         let (previous_config, new_config) = {
+             let mut state = self.state.lock().await;
+@@ -118,7 +126,7 @@
+             }
+             // User-only refreshes retain the current managed inputs and their
+             // admission binding. Only MCP refreshes can publish a new policy.
+-            let policy_guard = matches!(scope, RuntimeConfigRefresh::Mcp)
++            let policy_guard = matches!(scope, RuntimeConfigRefresh::Mcp | RuntimeConfigRefresh::Browser)
+                 .then(|| next_config.config_layer_stack.cloud_config_binding())
+                 .flatten()
+                 .map(|binding| binding.read());
+@@ -162,7 +170,7 @@
+                 .then(|| self.build_effective_session_config(&state.session_configuration));
+             state.session_configuration.original_config_do_not_use = Arc::clone(&config);
+             drop(policy_guard);
+-            if matches!(scope, RuntimeConfigRefresh::Mcp) {
++            if matches!(scope, RuntimeConfigRefresh::Mcp | RuntimeConfigRefresh::Browser) {
+                 self.services.mcp_runtime.invalidate_resource_caches();
+             }
+             self.mark_mcp_runtime_dirty();

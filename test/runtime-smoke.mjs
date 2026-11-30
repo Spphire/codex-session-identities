@@ -18,6 +18,7 @@ const requests = [];
 let releaseTurn = null;
 const endpoints = [];
 let rpc;
+let lastRpcMethod;
 
 function finish(response, text) {
   const id = `resp_${Date.now()}`;
@@ -61,6 +62,7 @@ function connect() {
     }else events.push(value);
   });
   return {child,events,diagnostics:()=>errors,call(method,params){return new Promise((resolve,reject)=>{
+    lastRpcMethod=method;
     const id=++sequence;const timer=setTimeout(()=>{waiters.delete(id);reject(new Error(`RPC timeout: ${method}; ${errors}`));},60000);
     waiters.set(id,{resolve,reject,timer});child.stdin.write(JSON.stringify({id,method,params})+'\n');
   });},async close(){
@@ -141,7 +143,7 @@ try {
   assert.ok(requests.every(request=>request.version===undefined),'Official compatibility version must not enter API provider requests');
   console.log(JSON.stringify({passed:true,historyMode,directory,sessions:[first,second],requests:requests.length,originalRuntimePid:initialPid}));
 } catch(error) {
-  console.error(JSON.stringify({directory,error:error.message,requests:requests.map(x=>x.label),events:rpc?.events.slice(-12).map(x=>({method:x.method,status:x.params?.turn?.status,error:x.params?.error?.message})),diagnostics:rpc?.diagnostics()}));
+  console.error(JSON.stringify({directory,lastRpcMethod,error:error.message,requests:requests.map(x=>x.label),events:rpc?.events.slice(-12).map(x=>({method:x.method,status:x.params?.turn?.status,error:x.params?.error?.message})),diagnostics:rpc?.diagnostics()}));
   process.exitCode=1;
 } finally {
   releaseTurn?.();if(rpc)await rpc.close();

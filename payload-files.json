@@ -1,6 +1,24 @@
 {
   "version": 1,
   "files": [
+    { "path": "permission-reconcile.cjs", "panelUpdate": true },
+    { "path": "bridge-log.cjs", "panelUpdate": true },
+    {
+      "path": "attached-thread-probe.mjs",
+      "panelUpdate": true
+    },
+    {
+      "path": "context-handoff.mjs",
+      "panelUpdate": true
+    },
+    {
+      "path": "encrypted-history.mjs",
+      "panelUpdate": true
+    },
+    {
+      "path": "public/encrypted-history.js",
+      "panelUpdate": true
+    },
     {
       "path": "ARCHITECTURE.md",
       "panelUpdate": true
@@ -31,6 +49,14 @@
     },
     {
       "path": "Start-RemoteNetworkForward.ps1",
+      "panelUpdate": true
+    },
+    {
+      "path": "Control-RemoteNetworkForward.ps1",
+      "panelUpdate": true
+    },
+    {
+      "path": "Install-NetworkForwardShortcuts.ps1",
       "panelUpdate": true
     },
     {
@@ -83,6 +109,10 @@
     },
     {
       "path": "client-version-compat.cjs",
+      "panelUpdate": true
+    },
+    {
+      "path": "compute-use-health.mjs",
       "panelUpdate": true
     },
     {
@@ -275,6 +305,18 @@
     },
     {
       "path": "tool-health.mjs",
+      "panelUpdate": true
+    },
+    {
+      "path": "request-verification.mjs",
+      "panelUpdate": true
+    },
+    {
+      "path": "public/identity-status.js",
+      "panelUpdate": true
+    },
+    {
+      "path": "ENCRYPTED-HISTORY.md",
       "panelUpdate": true
     }
   ]

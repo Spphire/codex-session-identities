@@ -1,0 +1,627 @@
+diff --git a/codex-rs/analytics/src/client_tests.rs b/codex-rs/analytics/src/client_tests.rs
+--- a/codex-rs/analytics/src/client_tests.rs
++++ b/codex-rs/analytics/src/client_tests.rs
+@@ -624,7 +624,8 @@
+ 
+ fn sample_thread(thread_id: &str) -> Thread {
+     Thread {
+-        originator: None,
++                attached_to_thread_id: None,
++originator: None,
+         environments: None,
+         id: thread_id.to_string(),
+         extra: None,
+diff --git a/codex-rs/analytics/src/tests/support.rs b/codex-rs/analytics/src/tests/support.rs
+--- a/codex-rs/analytics/src/tests/support.rs
++++ b/codex-rs/analytics/src/tests/support.rs
+@@ -104,7 +104,8 @@
+     parent_thread_id: Option<String>,
+ ) -> Thread {
+     Thread {
+-        originator: None,
++                attached_to_thread_id: None,
++originator: None,
+         environments: None,
+         id: thread_id.to_string(),
+         extra: None,
+diff --git a/codex-rs/app-server-protocol/src/protocol/common.rs b/codex-rs/app-server-protocol/src/protocol/common.rs
+--- a/codex-rs/app-server-protocol/src/protocol/common.rs
++++ b/codex-rs/app-server-protocol/src/protocol/common.rs
+@@ -3275,7 +3275,8 @@
+             response: v2::ThreadStartResponse {
+                 disabled_plugin_ids: Vec::new(),
+                 thread: v2::Thread {
+-                    originator: None,
++                                        attached_to_thread_id: None,
++originator: None,
+                     environments: None,
+                     id: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_string(),
+                     extra: None,
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/tests.rs b/codex-rs/app-server-protocol/src/protocol/v2/tests.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v2/tests.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/tests.rs
+@@ -291,7 +291,8 @@
+     let response = ThreadResumeResponse {
+         disabled_plugin_ids: Vec::new(),
+         thread: Thread {
+-            originator: Some("future_client".to_string()),
++                        attached_to_thread_id: None,
++originator: Some("future_client".to_string()),
+             environments: Some(vec![ThreadEnvironment {
+                 environment_id: "remote".to_string(),
+                 cwd: LegacyAppPathString::from_string(r"C:\workspace"),
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -543,6 +543,9 @@
+ /// Prefer using thread_id whenever possible.
+ pub struct ThreadForkParams {
+     pub thread_id: String,
++    /// Persist as a side chat attached to the resolved source, hidden from ordinary lists.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub attach_to_source: bool,
+ 
+     /// Start from the loaded parent's effective config, tools, environments, and
+     /// persisted history to maximize prompt-cache reuse. Requires a loaded,
+@@ -1472,6 +1475,12 @@
+ #[serde(rename_all = "camelCase")]
+ #[ts(export_to = "v2/")]
+ pub struct ThreadListParams {
++    /// Return only the persistent side chats attached to this thread, including empty chats.
++    #[ts(optional = nullable)]
++    pub attached_to_thread_id: Option<String>,
++    /// Include attached chats in title searches; ordinary lists keep them hidden.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub include_attached_threads: bool,
+     /// Opaque pagination cursor returned by a previous call.
+     #[ts(optional = nullable)]
+     pub cursor: Option<String>,
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread_data.rs
+@@ -219,6 +219,9 @@
+     pub forked_from_id: Option<String>,
+     /// The ID of the parent thread. This will only be set if this thread is a subagent.
+     pub parent_thread_id: Option<String>,
++    /// Persistent side-chat owner, independent of fork and spawn ancestry.
++    #[serde(default)]
++    pub attached_to_thread_id: Option<String>,
+     /// Usually the first user message in the thread, if available.
+     pub preview: String,
+     /// Whether the thread is ephemeral and should not be materialized on disk.
+@@ -305,6 +308,7 @@
+     session_id: String,
+     forked_from_id: Option<String>,
+     parent_thread_id: Option<String>,
++    attached_to_thread_id: Option<String>,
+     preview: String,
+     ephemeral: bool,
+     #[serde(default)]
+@@ -350,6 +354,7 @@
+             session_id: thread.session_id,
+             forked_from_id: thread.forked_from_id,
+             parent_thread_id: thread.parent_thread_id,
++            attached_to_thread_id: thread.attached_to_thread_id,
+             preview: thread.preview,
+             ephemeral: thread.ephemeral,
+             section: thread.section,
+diff --git a/codex-rs/app-server/src/request_processors/thread_delete.rs b/codex-rs/app-server/src/request_processors/thread_delete.rs
+--- a/codex-rs/app-server/src/request_processors/thread_delete.rs
++++ b/codex-rs/app-server/src/request_processors/thread_delete.rs
+@@ -37,7 +37,13 @@
+             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+ 
+         let thread_ids = self.state_db_spawn_subtree_thread_ids(thread_id).await?;
+-
++        if let Some(db) = self.state_db.as_ref() {
++            let attached = db.identity_attached_thread_parents().await
++                .map_err(|err| internal_error(format!("cannot inspect attached side chats: {err}")))?;
++            if attached.values().any(|parent| thread_ids.contains(parent)) {
++                return Err(invalid_request("delete attached side chats before deleting their parent"));
++            }
++        }
+         self.validate_root_thread_delete(thread_id, thread_ids.len() > 1)
+             .await?;
+         for thread_id_to_delete in thread_ids.iter().copied() {
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -80,6 +80,8 @@
+ }
+ 
+ struct ThreadListFilters {
++    attached_to_thread_id: Option<ThreadId>,
++    include_attached_threads: bool,
+     model_providers: Option<Vec<String>>,
+     source_kinds: Option<Vec<ThreadSourceKind>>,
+     archived: bool,
+@@ -2086,6 +2088,7 @@
+             let config_snapshot = loaded_thread.config_snapshot().await;
+             apply_live_thread_settings(&mut thread, &config_snapshot);
+         }
++        self.attach_thread_relation(&mut thread).await?;
+         self.attach_thread_name(thread_uuid, &mut thread).await;
+         thread.status = resolve_thread_status(
+             self.thread_watch_manager
+@@ -2149,6 +2152,7 @@
+                 .await,
+             /*has_in_progress_turn*/ false,
+         );
++        self.attach_thread_relation(&mut thread).await?;
+         self.attach_thread_name(thread_id, &mut thread).await;
+         let thread_id = thread.id.clone();
+         Ok((ThreadUnarchiveResponse { thread }, thread_id))
+@@ -2635,6 +2639,8 @@
+         params: ThreadListParams,
+     ) -> Result<ThreadListResponse, JSONRPCErrorError> {
+         let ThreadListParams {
++            attached_to_thread_id,
++            include_attached_threads,
+             cursor,
+             limit,
+             excluded_thread_ids,
+@@ -2652,6 +2658,11 @@
+             parent_thread_id,
+             ancestor_thread_id,
+         } = params;
++        if attached_to_thread_id.is_some() && (parent_thread_id.is_some() || ancestor_thread_id.is_some()) {
++            return Err(invalid_params("attachedToThreadId cannot be combined with parentThreadId or ancestorThreadId"));
++        }
++        let include_attached_threads=include_attached_threads && search_term.as_ref().is_some_and(|term| !term.trim().is_empty());
++        let attached_to_thread_id = attached_to_thread_id.map(|value| ThreadId::from_string(&value).map_err(|_| invalid_params("invalid attachedToThreadId"))).transpose()?;
+         let excluded_thread_ids = excluded_thread_ids.unwrap_or_default();
+         if excluded_thread_ids.len() > THREAD_LIST_MAX_EXCLUDED_IDS {
+             return Err(invalid_params(format!(
+@@ -2734,6 +2745,8 @@
+                 store_sort_key,
+                 sort_direction,
+                 ThreadListFilters {
++                    attached_to_thread_id,
++                    include_attached_threads,
+                     model_providers,
+                     source_kinds,
+                     archived: archived.unwrap_or(false),
+@@ -2748,17 +2761,23 @@
+             )
+             .await?;
+         let backwards_cursor = stored_threads.first().and_then(|thread| {
+-            thread_backwards_cursor_for_sort_key(thread, store_sort_key, sort_direction)
++            if attached_to_thread_id.is_some() || include_attached_threads {
++                let stamp=match store_sort_key {StoreThreadSortKey::CreatedAt=>Some(thread.created_at.timestamp_millis()),StoreThreadSortKey::UpdatedAt=>Some(thread.updated_at.timestamp_millis()),StoreThreadSortKey::RecencyAt=>Some(thread.recency_at.timestamp_millis()),StoreThreadSortKey::SectionPosition=>thread.section_position};
++                stamp.map(|stamp|format!("attached:{}|{}",stamp,thread.thread_id))
++            }else{thread_backwards_cursor_for_sort_key(thread, store_sort_key, sort_direction)}
+         });
+         let mut data = Vec::with_capacity(stored_threads.len());
+         let fallback_provider = self.config.model_provider_id.clone();
+ 
++        let attached_parents=if let Some(db)=self.state_db.as_ref(){db.identity_attached_thread_parents().await.map_err(|err|internal_error(format!("cannot read attached threads: {err}")))?}else{std::collections::HashMap::new()};
+         for stored_thread in stored_threads {
+-            let (thread, _) = thread_from_stored_thread(
++            let attached_parent=attached_parents.get(&stored_thread.thread_id).map(ToString::to_string);
++            let (mut thread, _) = thread_from_stored_thread(
+                 stored_thread,
+                 fallback_provider.as_str(),
+                 &self.config.cwd,
+             );
++            thread.attached_to_thread_id=attached_parent;
+             data.push(thread);
+         }
+ 
+@@ -2873,12 +2892,15 @@
+         });
+         let fallback_provider = self.config.model_provider_id.clone();
+         let mut data = Vec::with_capacity(search_results.len());
++        let attached_parents=if let Some(db)=self.state_db.as_ref(){db.identity_attached_thread_parents().await.map_err(|err|internal_error(format!("cannot read attached threads: {err}")))?}else{std::collections::HashMap::new()};
+         for result in search_results {
+-            let (thread, _) = thread_from_stored_thread(
++            let attached_parent=attached_parents.get(&result.thread.thread_id).map(ToString::to_string);
++            let (mut thread, _) = thread_from_stored_thread(
+                 result.thread,
+                 fallback_provider.as_str(),
+                 &self.config.cwd,
+             );
++            thread.attached_to_thread_id=attached_parent;
+             data.push(ThreadSearchResult {
+                 thread,
+                 snippet: result.snippet,
+@@ -3042,6 +3064,7 @@
+             )));
+         };
+ 
++        self.attach_thread_relation(&mut thread).await.map_err(ThreadReadViewError::JsonRpc)?;
+         thread.daybreak_enabled = thread.daybreak_enabled.or(pending_daybreak_enabled);
+ 
+         let has_live_in_progress_turn = if let Some(loaded_thread) = loaded_thread.as_ref() {
+@@ -4732,6 +4755,7 @@
+                 config_snapshot.model_provider_id.as_str(),
+                 /*include_turns*/ false,
+             );
++            self.attach_thread_relation(&mut thread_summary).await?;
+             thread_summary.session_id = existing_thread.startup_metadata().session_id.to_string();
+             thread_summary.thread_source = config_snapshot.thread_source.clone().map(Into::into);
+             apply_live_thread_settings(&mut thread_summary, &config_snapshot);
+@@ -5112,8 +5136,17 @@
+                 /*active_turn*/ None,
+             );
+         }
++        self.attach_thread_relation(&mut thread).await.map_err(|err|err.message)?;
+         self.attach_thread_name(thread_id, &mut thread).await;
+         Ok(thread)
++    }
++
++    async fn attach_thread_relation(&self, thread: &mut Thread) -> Result<(),JSONRPCErrorError> {
++        if let Some(db)=self.state_db.as_ref() {
++            let parents=db.identity_attached_thread_parents().await.map_err(|err|internal_error(format!("cannot read attached thread relation: {err}")))?;
++            thread.attached_to_thread_id=ThreadId::from_string(&thread.id).ok().and_then(|id|parents.get(&id).map(ToString::to_string));
++        }
++        Ok(())
+     }
+ 
+     async fn attach_thread_name(&self, thread_id: ThreadId, thread: &mut Thread) {
+@@ -5170,6 +5203,7 @@
+             ));
+         }
+         let ThreadForkParams {
++            attach_to_source,
+             thread_id,
+             experimental_prediction_mode,
+             last_turn_id,
+@@ -5192,6 +5226,9 @@
+             exclude_turns,
+             defer_goal_continuation,
+         } = params;
++        if attach_to_source && (ephemeral || defer_goal_continuation || self.state_db.is_none() || !self.thread_store.supports_paginated_history_lists()) {
++            return Err(invalid_request("attachToSource requires local persisted paginated storage; incompatible with ephemeral or deferGoalContinuation"));
++        }
+         let include_turns = !exclude_turns;
+         if sandbox.is_some() && permissions.is_some() {
+             return Err(invalid_request(
+@@ -5212,6 +5249,9 @@
+                 /*include_history*/ false,
+             )
+             .await?;
++        if attach_to_source && source_thread.history_mode != ThreadHistoryMode::Paginated {
++            return Err(invalid_request("attachToSource requires a paginated source"));
++        }
+         let inherited_fork = if experimental_prediction_mode {
+             // Keep inherited state and its preparation off the fork handler's stack.
+             let (mut options, settings) = Box::pin(async {
+@@ -5542,11 +5582,15 @@
+             .await?
+         };
+ 
+-        let reserved_thread_id = if inherited_identity.is_some() && !options.config.ephemeral {
++        let reserved_thread_id = if (inherited_identity.is_some() || attach_to_source) && !options.config.ephemeral {
+             Some(reserved_thread_id.unwrap_or_else(|| self.thread_manager.reserve_thread_id()))
+         } else {
+             reserved_thread_id
+         };
++        if attach_to_source {
++            self.state_db.as_ref().expect("validated local state").set_identity_thread_attachment(reserved_thread_id.expect("reserved attached fork"), source_thread_id).await
++                .map_err(|err| invalid_request(format!("cannot prepare attached side chat: {err}")))?;
++        }
+         let fork_identity = inherited_identity.map(|source| thread_identity::IdentityBinding {
+             identity_id: source.identity_id,
+             replay_policy: source.replay_policy,
+@@ -5591,6 +5635,10 @@
+         } = match new_thread {
+             Ok(new_thread) => new_thread,
+             Err(err) => {
++                if attach_to_source && let (Some(db), Some(child)) = (self.state_db.as_ref(), reserved_thread_id) {
++                    let _ = db.remove_identity_thread_attachment(child).await;
++                    let _ = self.save_identity_binding(child, None).await;
++                }
+                 remove_pending_thread_metadata(self.thread_store.as_ref(), reserved_thread_id)
+                     .await;
+                 return Err(match err.details() {
+@@ -5603,6 +5651,12 @@
+             }
+         };
+ 
++        if attach_to_source {
++            self.thread_store.persist_thread(thread_id, PersistContext::Standard).await
++                .map_err(|err| internal_error(format!("cannot persist attached side chat: {err}")))?;
++            self.state_db.as_ref().expect("validated local state").set_identity_thread_attachment(thread_id, source_thread_id).await
++                .map_err(|err| internal_error(format!("cannot confirm attached side chat: {err}")))?;
++        }
+         if let Some(binding) = fork_identity {
+             self.identity_bindings
+                 .lock()
+@@ -5761,6 +5815,7 @@
+         let active_permission_profile =
+             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
+         let thread_originator = config_snapshot.originator.clone();
++        self.attach_thread_relation(&mut thread).await?;
+         let response = ThreadForkResponse {
+             thread: thread.clone(),
+             disabled_plugin_ids: config_snapshot.disabled_plugin_ids,
+@@ -5851,6 +5906,29 @@
+         Ok(GetConversationSummaryResponse { summary })
+     }
+ 
++    async fn list_attached_thread_page(&self, params: StoreListThreadsParams, attached_ids: Option<&[ThreadId]>) -> Result<codex_thread_store::ThreadPage, JSONRPCErrorError> {
++        let db=self.state_db.as_ref().ok_or_else(|| invalid_request("attached threads require local sqlite storage"))?;
++        let anchor=params.cursor.as_deref().map(|cursor| {
++            let (stamp,id)=cursor.strip_prefix("attached:").and_then(|value| value.split_once('|')).ok_or_else(|| invalid_request("invalid attached thread cursor"))?;
++            let ts=stamp.parse::<i64>().ok().and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis).ok_or_else(|| invalid_request("invalid attached thread cursor"))?;
++            let id=ThreadId::from_string(id).map_err(|_| invalid_request("invalid attached thread cursor"))?;
++            Ok::<_,JSONRPCErrorError>(codex_state::Anchor{ts,id:Some(id)})
++        }).transpose()?;
++        let sources=params.allowed_sources.iter().map(|source| serde_json::to_value(source).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_default()).collect::<Vec<_>>();
++        let cwds=params.cwd_filters.as_ref().map(|paths|paths.iter().map(|path|codex_rollout::state_db::normalize_cwd_for_state_db(path)).collect::<Vec<_>>());
++        let filters=codex_state::ThreadFilterOptions {
++            archived_only:params.archived,allowed_sources:&sources,model_providers:params.model_providers.as_deref(),cwd_filters:cwds.as_deref(),
++            section:params.section.as_ref().map(Option::as_deref),project_id:params.project_id.as_ref().map(Option::as_deref),anchor:anchor.as_ref(),
++            sort_key:match params.sort_key {StoreThreadSortKey::CreatedAt=>codex_state::SortKey::CreatedAt,StoreThreadSortKey::UpdatedAt=>codex_state::SortKey::UpdatedAt,StoreThreadSortKey::RecencyAt=>codex_state::SortKey::RecencyAt,StoreThreadSortKey::SectionPosition=>codex_state::SortKey::SectionPosition},
++            sort_direction:match params.sort_direction {StoreSortDirection::Asc=>codex_state::SortDirection::Asc,StoreSortDirection::Desc=>codex_state::SortDirection::Desc},search_term:params.search_term.as_deref(),
++        };
++        let page=db.list_identity_attached_threads(attached_ids,params.page_size,filters).await.map_err(|err|internal_error(format!("cannot list attached threads: {err}")))?;
++        let mut items=Vec::with_capacity(page.items.len());
++        for metadata in page.items {items.push(self.thread_store.read_thread(StoreReadThreadParams{thread_id:metadata.id,include_archived:true,include_history:false}).await.map_err(thread_store_list_error)?);}
++        let next_cursor=page.next_anchor.and_then(|a|a.id.map(|id|format!("attached:{}|{}",a.ts.timestamp_millis(),id)));
++        Ok(codex_thread_store::ThreadPage {items,next_cursor})
++    }
++
+     async fn list_threads_common(
+         &self,
+         requested_page_size: usize,
+@@ -5860,6 +5938,8 @@
+         filters: ThreadListFilters,
+     ) -> Result<(Vec<StoredThread>, Option<String>), JSONRPCErrorError> {
+         let ThreadListFilters {
++            attached_to_thread_id,
++            include_attached_threads,
+             model_providers,
+             source_kinds,
+             archived,
+@@ -5871,6 +5951,12 @@
+             relation_filter,
+             excluded_thread_ids,
+         } = filters;
++        let attached_parents = if let Some(db) = self.state_db.as_ref() {
++            db.identity_attached_thread_parents().await.map_err(|err| internal_error(format!("cannot read attached threads: {err}")))?
++        } else {
++            if attached_to_thread_id.is_some() { return Err(invalid_request("attachedToThreadId requires local sqlite storage")); }
++            std::collections::HashMap::new()
++        };
+         let mut cursor_obj = cursor;
+         let mut seen_cursors: HashSet<String> = cursor_obj.iter().cloned().collect();
+         let mut remaining = requested_page_size;
+@@ -5885,11 +5971,11 @@
+                     Some(providers)
+                 }
+             }
+-            None if relation_filter.is_some() => None,
++            None if relation_filter.is_some() || attached_to_thread_id.is_some() => None,
+             None => Some(vec![self.config.model_provider_id.clone()]),
+         };
+         let (allowed_sources_vec, source_kind_filter) =
+-            if relation_filter.is_some() && source_kinds.is_none() {
++            if (relation_filter.is_some() || attached_to_thread_id.is_some()) && source_kinds.is_none() {
+                 (Vec::new(), None)
+             } else {
+                 compute_source_filters(source_kinds)
+@@ -5902,9 +5988,7 @@
+ 
+         while remaining > 0 {
+             let page_size = remaining.min(THREAD_LIST_MAX_LIMIT);
+-            let page = self
+-                .thread_store
+-                .list_threads(StoreListThreadsParams {
++            let params = StoreListThreadsParams {
+                     page_size,
+                     cursor: cursor_obj.clone(),
+                     sort_key,
+@@ -5918,9 +6002,15 @@
+                     search_term: search_term.clone(),
+                     use_state_db_only,
+                     relation_filter,
+-                })
+-                .await
+-                .map_err(thread_store_list_error)?;
++                };
++            let page = if let Some(parent)=attached_to_thread_id {
++                let ids=attached_parents.iter().filter_map(|(child,source)|(*source==parent).then_some(*child)).collect::<Vec<_>>();
++                self.list_attached_thread_page(params,Some(&ids)).await?
++            } else if include_attached_threads {
++                self.list_attached_thread_page(params,None).await?
++            } else {
++                self.thread_store.list_threads(params).await.map_err(thread_store_list_error)?
++            };
+ 
+             let mut filtered = Vec::with_capacity(page.items.len());
+             for it in page.items {
+@@ -5929,7 +6019,12 @@
+                     it.agent_nickname.clone(),
+                     it.agent_role.clone(),
+                 );
+-                if !excluded_thread_ids.contains(&it.thread_id)
++                let attached_parent = attached_parents.get(&it.thread_id);
++                let attachment_matches = match attached_to_thread_id {
++                    Some(parent) => attached_parent == Some(&parent),
++                    None => attached_parent.is_none() || include_attached_threads,
++                };
++                if attachment_matches && !excluded_thread_ids.contains(&it.thread_id)
+                     && source_kind_filter
+                         .as_ref()
+                         .is_none_or(|filter| source_kind_matches(&source, filter))
+@@ -6488,7 +6583,8 @@
+     let history = thread.history;
+     let thread_id = thread.thread_id.to_string();
+     let thread = Thread {
+-        id: thread_id.clone(),
++                attached_to_thread_id: None,
++id: thread_id.clone(),
+         environments: None,
+         extra: None,
+         session_id: thread_id,
+@@ -6679,7 +6775,8 @@
+ ) -> Thread {
+     let now = time::OffsetDateTime::now_utc().unix_timestamp();
+     Thread {
+-        id: thread_id.to_string(),
++                attached_to_thread_id: None,
++id: thread_id.to_string(),
+         environments: Some(
+             config_snapshot
+                 .environment_selections()
+diff --git a/codex-rs/app-server/src/request_processors/thread_resume_redaction.rs b/codex-rs/app-server/src/request_processors/thread_resume_redaction.rs
+--- a/codex-rs/app-server/src/request_processors/thread_resume_redaction.rs
++++ b/codex-rs/app-server/src/request_processors/thread_resume_redaction.rs
+@@ -203,7 +203,8 @@
+ 
+     fn test_thread(items: Vec<ThreadItem>) -> Thread {
+         Thread {
+-            originator: None,
++                        attached_to_thread_id: None,
++originator: None,
+             environments: None,
+             id: "thread-1".to_string(),
+             extra: None,
+diff --git a/codex-rs/app-server/src/request_processors/thread_summary.rs b/codex-rs/app-server/src/request_processors/thread_summary.rs
+--- a/codex-rs/app-server/src/request_processors/thread_summary.rs
++++ b/codex-rs/app-server/src/request_processors/thread_summary.rs
+@@ -260,7 +260,8 @@
+ 
+     let thread_id = conversation_id.to_string();
+     Thread {
+-        originator: None,
++                attached_to_thread_id: None,
++originator: None,
+         environments: None,
+         id: thread_id.clone(),
+         extra: None,
+diff --git a/codex-rs/exec/src/lib_tests.rs b/codex-rs/exec/src/lib_tests.rs
+--- a/codex-rs/exec/src/lib_tests.rs
++++ b/codex-rs/exec/src/lib_tests.rs
+@@ -351,7 +351,8 @@
+ #[test]
+ fn turn_items_for_thread_returns_matching_turn_items() {
+     let thread = AppServerThread {
+-        environments: None,
++                attached_to_thread_id: None,
++environments: None,
+         id: "thread-1".to_string(),
+         extra: None,
+         session_id: "thread-1".to_string(),
+@@ -848,7 +849,8 @@
+     ThreadStartResponse {
+         disabled_plugin_ids: Vec::new(),
+         thread: codex_app_server_protocol::Thread {
+-            originator: None,
++                        attached_to_thread_id: None,
++originator: None,
+             environments: None,
+             id: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_string(),
+             extra: None,
+diff --git a/codex-rs/state/src/runtime.rs b/codex-rs/state/src/runtime.rs
+--- a/codex-rs/state/src/runtime.rs
++++ b/codex-rs/state/src/runtime.rs
+@@ -56,6 +56,7 @@
+ #[cfg(test)]
+ pub(crate) mod test_support;
+ mod thread_attachments;
++mod identity_attached_threads;
+ mod thread_metadata;
+ mod thread_read_state;
+ mod thread_section_order;
+diff --git a/codex-rs/state/src/runtime/identity_attached_threads.rs b/codex-rs/state/src/runtime/identity_attached_threads.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/state/src/runtime/identity_attached_threads.rs
+@@ -0,0 +1,83 @@
++//! Backport persistent-side-chat relations without claiming official migration IDs.
++use super::*;
++use std::collections::HashMap;
++
++impl StateRuntime {
++    /// Query an explicit attachment set, including children with no own user turn.
++    pub async fn list_identity_attached_threads(&self, ids: Option<&[ThreadId]>, page_size: usize, filters: crate::ThreadFilterOptions<'_>) -> anyhow::Result<crate::ThreadsPage> {
++        if ids.is_some_and(|ids| ids.is_empty()) { return Ok(crate::ThreadsPage {items: Vec::new(), parent_thread_ids: HashMap::new(), next_anchor: None, num_scanned_rows: 0}); }
++        let mut builder=QueryBuilder::<Sqlite>::new("");
++        super::threads::push_thread_select_columns(&mut builder);
++        builder.push(" FROM threads");
++        super::threads::push_thread_filters_with_preview(&mut builder,filters,true,true);
++        if let Some(ids)=ids {
++            builder.push(" AND threads.id IN (");
++            let mut separated=builder.separated(",");
++            for id in ids { separated.push_bind(id.to_string()); }
++            separated.push_unseparated(")");
++        }
++        super::threads::push_thread_order_and_limit(&mut builder,filters.sort_key,filters.sort_direction,super::threads::OrderByIndex::Disabled,true,page_size.saturating_add(1));
++        let rows=builder.build().fetch_all(self.pool.as_ref()).await?;
++        let mut items=rows.iter().map(|row| ThreadRow::try_from_row(row).and_then(ThreadMetadata::try_from)).collect::<anyhow::Result<Vec<_>>>()?;
++        let num_scanned_rows=items.len();
++        let next_anchor=if items.len()>page_size {items.pop();items.last().and_then(|it| anchor_from_item(it,filters.sort_key,true))}else{None};
++        Ok(crate::ThreadsPage {items,parent_thread_ids:HashMap::new(),next_anchor,num_scanned_rows})
++    }
++
++    async fn has_official_attached_thread_column(&self) -> anyhow::Result<bool> {
++        let rows = sqlx::query("PRAGMA table_info(threads)").fetch_all(self.pool.as_ref()).await?;
++        Ok(rows.iter().any(|row| row.try_get::<String, _>("name").ok().as_deref() == Some("attached_thread_parent_id")))
++    }
++
++    pub async fn identity_attached_thread_parents(&self) -> anyhow::Result<HashMap<ThreadId, ThreadId>> {
++        let mut result = HashMap::new();
++        let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='identity_attached_threads'").fetch_one(self.pool.as_ref()).await?;
++        if exists != 0 {
++            let rows = sqlx::query("SELECT a.thread_id, a.parent_id FROM identity_attached_threads a JOIN threads c ON c.id=a.thread_id JOIN threads p ON p.id=a.parent_id").fetch_all(self.pool.as_ref()).await?;
++            for row in rows {
++                let child = ThreadId::from_string(&row.try_get::<String, _>("thread_id")?)?;
++                let parent = ThreadId::from_string(&row.try_get::<String, _>("parent_id")?)?;
++                result.insert(child, parent);
++            }
++        }
++        if self.has_official_attached_thread_column().await? {
++            let rows = sqlx::query("SELECT id, attached_thread_parent_id FROM threads WHERE attached_thread_parent_id IS NOT NULL").fetch_all(self.pool.as_ref()).await?;
++            for row in rows {
++                let child = ThreadId::from_string(&row.try_get::<String, _>("id")?)?;
++                let parent = ThreadId::from_string(&row.try_get::<String, _>("attached_thread_parent_id")?)?;
++                if let Some(previous) = result.insert(child, parent) { anyhow::ensure!(previous == parent, "conflicting persistent side-chat relation"); }
++            }
++        }
++        Ok(result)
++    }
++
++    pub async fn set_identity_thread_attachment(&self, child: ThreadId, parent: ThreadId) -> anyhow::Result<()> {
++        anyhow::ensure!(child != parent, "a thread cannot attach to itself");
++        sqlx::query("CREATE TABLE IF NOT EXISTS identity_attached_threads(thread_id TEXT PRIMARY KEY NOT NULL,parent_id TEXT NOT NULL CHECK(thread_id <> parent_id))").execute(self.pool.as_ref()).await?;
++        sqlx::query("CREATE INDEX IF NOT EXISTS identity_attached_threads_parent ON identity_attached_threads(parent_id)").execute(self.pool.as_ref()).await?;
++        sqlx::query("CREATE TRIGGER IF NOT EXISTS identity_attached_threads_protect_parent BEFORE DELETE ON threads WHEN EXISTS(SELECT 1 FROM identity_attached_threads a JOIN threads c ON c.id=a.thread_id WHERE a.parent_id=OLD.id) BEGIN SELECT RAISE(ABORT,'delete attached side chats before deleting their parent'); END").execute(self.pool.as_ref()).await?;
++        sqlx::query("CREATE TRIGGER IF NOT EXISTS identity_attached_threads_cleanup AFTER DELETE ON threads BEGIN DELETE FROM identity_attached_threads WHERE thread_id=OLD.id; END").execute(self.pool.as_ref()).await?;
++        let official = self.has_official_attached_thread_column().await?;
++        let mut tx = self.pool.begin().await?;
++        let exists: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE id=? AND history_mode='paginated' AND archived=0").bind(parent.to_string()).fetch_one(&mut *tx).await?;
++        anyhow::ensure!(exists == 1, "attached side chat requires a saved unarchived paginated source");
++        // New forks always reserve a fresh ID. Existing IDs may be idempotently
++        // confirmed, but never reparented or allowed to form attachment cycles.
++        let rows = sqlx::query("SELECT thread_id,parent_id FROM identity_attached_threads").fetch_all(&mut *tx).await?;
++        let links: HashMap<String,String> = rows.into_iter().map(|r| Ok((r.try_get("thread_id")?,r.try_get("parent_id")?))).collect::<Result<_,sqlx::Error>>()?;
++        let mut ancestor=parent.to_string();let mut seen=std::collections::HashSet::new();
++        while seen.insert(ancestor.clone()) { anyhow::ensure!(ancestor != child.to_string(), "attachment cycle"); match links.get(&ancestor) {Some(next)=>ancestor=next.clone(),None=>break} }
++        if let Some(existing)=links.get(&child.to_string()) { anyhow::ensure!(existing == &parent.to_string(), "cannot reparent an attached thread"); }
++        sqlx::query("INSERT OR IGNORE INTO identity_attached_threads(thread_id,parent_id) VALUES(?,?)").bind(child.to_string()).bind(parent.to_string()).execute(&mut *tx).await?;
++        if official {
++            sqlx::query("UPDATE threads SET attached_thread_parent_id=? WHERE id=? AND (attached_thread_parent_id IS NULL OR attached_thread_parent_id=?)").bind(parent.to_string()).bind(child.to_string()).bind(parent.to_string()).execute(&mut *tx).await?;
++        }
++        tx.commit().await?;
++        Ok(())
++    }
++
++    pub async fn remove_identity_thread_attachment(&self, child: ThreadId) -> anyhow::Result<()> {
++        sqlx::query("DELETE FROM identity_attached_threads WHERE thread_id=?").bind(child.to_string()).execute(self.pool.as_ref()).await?;
++        Ok(())
++    }
++}
+diff --git a/codex-rs/state/src/runtime/threads.rs b/codex-rs/state/src/runtime/threads.rs
+--- a/codex-rs/state/src/runtime/threads.rs
++++ b/codex-rs/state/src/runtime/threads.rs
+@@ -1417,7 +1417,7 @@
+     );
+ }
+ 
+-fn push_thread_filters_with_preview<'a>(
++pub(super) fn push_thread_filters_with_preview<'a>(
+     builder: &mut QueryBuilder<Sqlite>,
+     options: ThreadFilterOptions<'a>,
+     include_thread_id_tiebreaker: bool,

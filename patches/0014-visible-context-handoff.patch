@@ -1,0 +1,203 @@
+diff --git a/codex-rs/core/src/identity_replay.rs b/codex-rs/core/src/identity_replay.rs
+--- a/codex-rs/core/src/identity_replay.rs
++++ b/codex-rs/core/src/identity_replay.rs
+@@ -13,6 +13,8 @@
+ pub struct IdentityReplayPolicy {
+     scope: String,
+     origins: BTreeMap<String, CipherOrigin>,
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    visible_handoffs: BTreeMap<String, String>,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+@@ -60,9 +62,37 @@
+         Ok(policy)
+     }
+ 
++    pub fn context_digest(items: &[ResponseItem]) -> Result<String, String> {
++        let bytes = serde_json::to_vec(items).map_err(|_| "cannot fingerprint current context")?;
++        Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, &bytes).to_string())
++    }
++
++    /// Explicit, reviewed lossy handoff; ciphertext and durable history remain intact.
++    pub fn accept_handoff(&mut self, items: &[ResponseItem], expected_digest: &str, summary: &str) -> Result<(), String> {
++        if summary.trim().is_empty() || summary.len() > 32768 {
++            return Err("encrypted_history_invalid_handoff: summary must contain 1..32768 UTF-8 bytes".into());
++        }
++        if Self::context_digest(items)? != expected_digest {
++            return Err("encrypted_history_context_changed: context changed after preview; prepare a new handoff".into());
++        }
++        let mut replacements = Vec::new();
++        for item in items {
++            if !matches!(item, ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }) { continue; }
++            for cipher in fingerprints(item)? {
++                if self.origins.get(&cipher).is_some_and(|origin| origin.scope.as_ref() != Some(&self.scope)) {
++                    replacements.push(cipher);
++                }
++            }
++        }
++        if replacements.is_empty() { return Err("encrypted_history_handoff_not_needed: no incompatible compaction in current context".into()); }
++        for cipher in replacements { self.visible_handoffs.insert(cipher, summary.trim().to_string()); }
++        Ok(())
++    }
++
+     /// Call only on the outbound request copy. Returning an error never changes `items`.
+     pub fn apply(&self, items: &mut Vec<ResponseItem>) -> Result<(), String> {
+         let mut result = Vec::with_capacity(items.len());
++        let mut emitted_handoffs = std::collections::BTreeSet::new();
+         for original in items.iter() {
+             let mut incompatible = false;
+             for cipher in fingerprints(original)? {
+@@ -81,7 +111,19 @@
+             }
+             match original {
+                 ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => {
+-                    return Err("encrypted_history_requires_handoff: an opaque compaction belongs to another or unknown identity; create a visible context handoff before switching; original history was preserved".into());
++                    let summary = fingerprints(original)?.into_iter().find_map(|cipher| self.visible_handoffs.get(&cipher));
++                    let Some(summary) = summary else {
++                        return Err("encrypted_history_requires_handoff: an opaque compaction belongs to another or unknown identity; create a visible context handoff before switching; original history was preserved".into());
++                    };
++                    if emitted_handoffs.insert(summary.clone()) {
++                        result.push(ResponseItem::Message {
++                            id: None, encrypted_content: None, status: None, role: "assistant".into(),
++                            content: vec![ContentItem::OutputText {
++                                text: format!("Visible context handoff approved for an identity switch. This replaces an unreadable encrypted checkpoint; it is incomplete and is not decrypted hidden context. Original history remains saved. Verify uncertain facts against source files.\n\n{summary}"),
++                                annotations: None, logprobs: None,
++                            }], phase: None, internal_chat_message_metadata_passthrough: None,
++                        });
++                    }
+                 }
+                 ResponseItem::Reasoning { summary, .. } => {
+                     // Only the user-visible summary can cross the boundary, never raw reasoning.
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -712,6 +712,27 @@
+     pub thread_id: String,
+     pub identity_id: String,
+     pub expected_revision: u32,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    #[ts(optional)]
++    pub context_handoff: Option<IdentityContextHandoff>,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++#[ts(export_to = "v2/")]
++pub struct IdentityContextHandoff {
++    pub context_digest: String,
++    pub summary: String,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
++#[serde(rename_all = "camelCase")]
++#[ts(export_to = "v2/")]
++pub struct ThreadIdentityHandoffReadResponse {
++    pub revision: u32,
++    pub identity_revision: u32,
++    pub context_digest: String,
++    pub opaque_compactions: u32,
+ }
+ 
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+diff --git a/codex-rs/app-server-protocol/src/protocol/common.rs b/codex-rs/app-server-protocol/src/protocol/common.rs
+--- a/codex-rs/app-server-protocol/src/protocol/common.rs
++++ b/codex-rs/app-server-protocol/src/protocol/common.rs
+@@ -783,6 +783,11 @@
+         params: v2::ThreadIdentityReadParams,
+         serialization: thread_id(params.thread_id),
+         response: v2::ThreadIdentityResponse,
++    },
++    ThreadIdentityHandoffRead => "thread/identity/handoffRead" {
++        params: v2::ThreadIdentityReadParams,
++        serialization: thread_id(params.thread_id),
++        response: v2::ThreadIdentityHandoffReadResponse,
+     },
+     ThreadIdentitySet => "thread/identity/set" {
+         params: v2::ThreadIdentitySetParams,
+diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -991,6 +991,7 @@
+             | ClientRequest::ThreadFork { .. }
+             | ClientRequest::ThreadResume { .. }
+             | ClientRequest::ThreadRevert { .. }
++            | ClientRequest::ThreadIdentityHandoffRead { .. }
+             | ClientRequest::ThreadIdentitySet { .. }
+             | ClientRequest::ThreadIdentityForceSet { .. }
+             | ClientRequest::ThreadSettingsUpdate { .. }
+@@ -1486,6 +1487,9 @@
+                 .thread_identity_read(params)
+                 .await
+                 .map(|response| Some(response.into())),
++            ClientRequest::ThreadIdentityHandoffRead { params, .. } => self
++                .thread_processor.thread_identity_handoff_read(params).await
++                .map(|response| Some(response.into())),
+             ClientRequest::ThreadIdentitySet { params, .. } => self
+                 .thread_processor
+                 .thread_identity_set(
+diff --git a/codex-rs/app-server/src/request_processors/thread_identity.rs b/codex-rs/app-server/src/request_processors/thread_identity.rs
+--- a/codex-rs/app-server/src/request_processors/thread_identity.rs
++++ b/codex-rs/app-server/src/request_processors/thread_identity.rs
+@@ -332,6 +332,26 @@
+         })
+     }
+ 
++    pub(crate) async fn thread_identity_handoff_read(
++        &self, params: ThreadIdentityReadParams,
++    ) -> Result<codex_app_server_protocol::ThreadIdentityHandoffReadResponse, JSONRPCErrorError> {
++        let (id, thread) = self.load_thread(&params.thread_id).await?;
++        let snapshot = thread.config_snapshot().await;
++        if snapshot.ephemeral || snapshot.session_source.is_non_root_agent() {
++            return Err(invalid_request("context handoff requires a persisted root thread"));
++        }
++        let history = thread.conversation_history_snapshot().await;
++        let items: Vec<_> = history.items().cloned().collect();
++        Ok(codex_app_server_protocol::ThreadIdentityHandoffReadResponse {
++            revision: 1,
++            identity_revision: self.load_identity_binding(id).await?.map_or(0, |b| b.revision),
++            context_digest: codex_core::identity_replay::IdentityReplayPolicy::context_digest(&items).map_err(invalid_request)?,
++            opaque_compactions: items.iter().filter(|item| matches!(item,
++                codex_protocol::models::ResponseItem::Compaction { .. } |
++                codex_protocol::models::ResponseItem::ContextCompaction { encrypted_content: Some(_), .. })).count() as u32,
++        })
++    }
++
+     pub(crate) async fn thread_identity_set(
+         &self,
+         request_id: ConnectionRequestId,
+@@ -344,6 +364,7 @@
+         let requested_id = ThreadId::from_string(&params.thread_id)
+             .map_err(|_| invalid_params("invalid thread ID"))?;
+         if self.thread_manager.get_thread(requested_id).await.is_err() {
++            if params.context_handoff.is_some() { return Err(invalid_request("context handoff requires the previewed chat to remain loaded; reopen and preview again")); }
+             let previous = self.load_identity_binding(requested_id).await?;
+             if previous.as_ref().map_or(0, |b| b.revision) != params.expected_revision {
+                 return Err(invalid_request(
+@@ -525,12 +546,16 @@
+         }
+         next.auth_manager = manager;
+         let history = thread.conversation_history_snapshot().await;
+-        let replay_policy = codex_core::identity_replay::IdentityReplayPolicy::switch(
++        let mut replay_policy = codex_core::identity_replay::IdentityReplayPolicy::switch(
+             previous.as_ref().and_then(|b| b.replay_policy.as_ref()),
+             codex_core::identity_replay::IdentityReplayPolicy::scope(&params.identity_id, &next.config.model_provider_id, &next.config.expected_model_identity),
+             history.items(),
+         ).map_err(invalid_request)?;
+-        replay_policy.apply(&mut history.items().cloned().collect()).map_err(invalid_request)?;
++        let items: Vec<_> = history.items().cloned().collect();
++        if let Some(handoff) = &params.context_handoff {
++            replay_policy.accept_handoff(&items, &handoff.context_digest, &handoff.summary).map_err(invalid_request)?;
++        }
++        replay_policy.apply(&mut items.clone()).map_err(invalid_request)?;
+         next.config.identity_replay_policy = Some(replay_policy.clone());
+         let binding = IdentityBinding {
+             identity_id: params.identity_id,
+@@ -658,6 +683,7 @@
+     ) -> Result<ThreadIdentityResponse, JSONRPCErrorError> {
+         validate_identity_id(&params.identity_id)?;
+         let id = ThreadId::from_string(&params.thread_id).map_err(|_| invalid_params("invalid thread ID"))?;
++        if params.context_handoff.is_some() { return Err(invalid_request("context handoff requires an idle ordinary switch, not forced cleanup")); }
+         let current = self.thread_identity_read(ThreadIdentityReadParams { thread_id: params.thread_id.clone() }).await?;
+         if current.verified && current.identity_id.as_ref() == Some(&params.identity_id) { return Ok(current); }
+         if current.revision != params.expected_revision { return Err(invalid_request("identity revision changed; refresh before forcing")); }

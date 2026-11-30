@@ -47,7 +47,25 @@ function Start-IdentityPackageContext([string]$DesktopExe,[string]$Installation,
         if(Test-Path -LiteralPath $request){Remove-Item -LiteralPath $request -Force}
     }
 }
+function Set-IdentityLauncherMemoryPriority {
+    # Windows children inherit the memory priority of the launching process.
+    try {
+        if (!('IdentityLauncherMemory' -as [type])) {
+            Add-Type 'using System; using System.Runtime.InteropServices;
+public static class IdentityLauncherMemory {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool SetProcessInformation(IntPtr process, int kind, ref uint value, uint size);
+}'
+        }
+        $normal = [uint32]5
+        if (![IdentityLauncherMemory]::SetProcessInformation([IntPtr](-1), 0, [ref]$normal, 4)) {
+            throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+    } catch { Write-Warning ("Could not restore normal desktop memory priority: " + $_.Exception.Message) }
+}
+
 function Start-IdentityDesktop([string]$DesktopExe,[string]$Installation,[string]$Arguments='',[switch]$Probe) {
+    if (!$Probe) { Set-IdentityLauncherMemoryPriority }
     # Launch directly: ShellExecute/Chromium relaunch can discard our environment.
     $info=New-Object Diagnostics.ProcessStartInfo
     $info.FileName=$DesktopExe

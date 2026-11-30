@@ -61,7 +61,8 @@ export class TerminalSwitch {
           c.waiting.delete(threadId);
           return {status:'applied',verified:true,identityId:result.identityId};
         }catch(error){
-          if(this.bridge.status().pid===t.pid){c.store.reject(threadId,`runtime-${t.pid}`,t.revision,'force_unverified');c.waiting.delete(threadId)}
+          if(this.bridge.status().pid===t.pid){c.store.reject(threadId,`runtime-${t.pid}`,t.revision,/encrypted_history_/.test(error.message)?'encrypted_history_incompatible':'force_unverified');c.waiting.delete(threadId)}
+          if(/encrypted_history_/.test(error.message))throw new Error('历史密文与目标身份不兼容，已停止切换并保留原始历史。请先交接可见上下文。');
           const detail=/timeout|deadline|超时/i.test(error.message)?'清理或切换超时，请刷新核对实际身份。':/revision|changed|变化/i.test(error.message)?'会话或切换请求已变化。':/auth|credential|login|登录/i.test(error.message)?'请检查目标账号登录状态。':'请刷新运行时状态并检查后台诊断。';
           throw new Error('强制切换未核验成功，已停止自动排队。'+detail);
         }

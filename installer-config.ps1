@@ -23,6 +23,10 @@ function New-IdentityRuntimeConfiguration([object]$Existing,[string]$CodexExe,[s
     }
     if($proxy){$config.networkProxyUrl=$proxy}
     $config.backendRuntimeManifest=Normalize-IdentityPath (Join-Path $InstallDirectory 'backend-runtime\manifest.json')
+    # Capabilities follow the paired payload, not a previous installation's claim.
+    $paired=$null
+    if(Test-Path -LiteralPath $config.backendRuntimeManifest){$paired=Get-Content -LiteralPath $config.backendRuntimeManifest -Raw -Encoding UTF8|ConvertFrom-Json}
+    $config.attachedThreadsRevision=if($paired -and [int]$paired.attachedThreadsRevision -eq 1){1}else{0}
     $config.identityForceRevision=if([int]$old.identityForceRevision -eq 1){1}else{1}
     return [pscustomobject]$config
 }

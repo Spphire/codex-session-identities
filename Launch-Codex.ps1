@@ -116,8 +116,15 @@ try{
     . (Join-Path $PSScriptRoot 'resolve-installation.ps1')
     $configuration=Resolve-CodexInstallation $configuration $PSScriptRoot
     Write-LauncherStatus 'checking_browser_runtime_paths' @{}
-    $browserRepair=& (Join-Path $PSScriptRoot 'node.exe') (Join-Path $PSScriptRoot 'repair-browser-runtime.mjs') $PSScriptRoot|ConvertFrom-Json
-    if($LASTEXITCODE -ne 0 -or !$browserRepair.passed){throw ('Browser runtime path check failed: '+$browserRepair.error)}
+    $browserRuntimeWarning=$null
+    try{
+        $browserRepair=& (Join-Path $PSScriptRoot 'node.exe') (Join-Path $PSScriptRoot 'repair-browser-runtime.mjs') $PSScriptRoot|ConvertFrom-Json
+        if($LASTEXITCODE -ne 0 -or !$browserRepair.passed){throw ('Browser runtime path check deferred: '+$browserRepair.error)}
+    }catch{
+        # Desktop provisions this optional runtime after updates. Continue to
+        # the provider and protocol checks without guessing a runtime version.
+        $browserRuntimeWarning=$_.Exception.Message
+    }
     Write-LauncherStatus 'repairing_provider_aliases' @{}
     $aliasRepair=& (Join-Path $PSScriptRoot 'node.exe') (Join-Path $PSScriptRoot 'ensure-provider-aliases.mjs') $PSScriptRoot|ConvertFrom-Json
     if($LASTEXITCODE -ne 0 -or !$aliasRepair.passed){throw 'Missing identity provider definitions could not be repaired. See the configuration backup and identity profile status.'}
@@ -142,6 +149,7 @@ try{
     $env:CODEX_HOME=$configuration.codexHome
     # Resolve-IdentityRuntime already verified the complete paired native runtime.
     $env:CODEX_CLI_PATH=Join-Path $PSScriptRoot 'codex-identity.exe'
+    $env:CODEX_IDENTITY_ORIGINAL_CLI=$configuration.originalCodexExe
     $env:IDENTITY_PANEL_PORT=[string]$configuration.panelPort
     $env:RUST_MIN_STACK='33554432'
     $status=& (Join-Path $PSScriptRoot 'node.exe') (Join-Path $PSScriptRoot 'runtime-status.mjs') $configuration.codexHome|ConvertFrom-Json
@@ -155,6 +163,7 @@ try{
     $previousBackendPid=if($backend){[int]$backend.ProcessId}else{0}
     if($CheckOnly){
         $result=@{ready=[bool]$alreadyLoaded;preflightReady=$true;protocolVerified=$true;desktopVerified=[bool]$desktopCompatibility.passed;desktopVerificationMode='normal-start-handshake';fingerprint=$compatibility.fingerprint;backendLoaded=[bool]$alreadyLoaded;desktopRunning=[bool]$running.Count;restartRequired=[bool]$mustRestart;backendPid=$previousBackendPid;administratorRequested=[bool]$Admin;launcherElevated=(Test-LauncherAdministrator);backendElevated=$backendElevated}
+        $result.browserRuntimeWarning=$browserRuntimeWarning
         Write-LauncherStatus 'preflight_passed' $result
         $result|ConvertTo-Json -Compress
         exit 0
@@ -191,7 +200,7 @@ try{
     & (Join-Path $PSScriptRoot 'node.exe') (Join-Path $PSScriptRoot 'open-panel.mjs') --check
     if($LASTEXITCODE -ne 0){throw 'Identity backend is active, but the panel service could not start.'}
     Start-Process -FilePath (Join-Path $PSScriptRoot 'identity-tray.exe') -WindowStyle Hidden
-    Write-LauncherStatus 'ready' @{backendPid=$status.pid;desktopLaunchPid=$desktop.Id;panelPort=$configuration.panelPort;administratorRequested=[bool]$Admin;launcherElevated=(Test-LauncherAdministrator);backendElevated=$backendElevated}
+    Write-LauncherStatus 'ready' @{browserRuntimeWarning=$browserRuntimeWarning;backendPid=$status.pid;desktopLaunchPid=$desktop.Id;panelPort=$configuration.panelPort;administratorRequested=[bool]$Admin;launcherElevated=(Test-LauncherAdministrator);backendElevated=$backendElevated}
     $successful=@{time=[DateTime]::UtcNow.ToString('o');fingerprint=$compatibility.fingerprint;configuration=$configuration;backendPid=$status.pid;backendElevated=$backendElevated}
     $successfulPath=Join-Path $PSScriptRoot 'last-successful-launch.json'
     [IO.File]::WriteAllText(($successfulPath+'.tmp'),($successful|ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false))

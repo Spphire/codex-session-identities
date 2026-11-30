@@ -80,12 +80,24 @@ export function readCatalog(codexDirectory, switcherDirectory) {
     if (!wanted.every(x => columns.has(x))) throw new Error('Unsupported thread database schema');
     const nameColumn = columns.has('name') ? ', name' : '';
     const rows = db.prepare(`SELECT ${wanted.join(',')}${nameColumn} FROM threads ORDER BY updated_at DESC, id`).all();
+    const attachedParents = new Map();
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='identity_attached_threads'").get()) {
+      for (const row of db.prepare('SELECT a.thread_id, a.parent_id FROM identity_attached_threads a JOIN threads c ON c.id=a.thread_id JOIN threads p ON p.id=a.parent_id').all()) attachedParents.set(row.thread_id,row.parent_id);
+    }
+    if (columns.has('attached_thread_parent_id')) {
+      for (const row of db.prepare('SELECT id, attached_thread_parent_id FROM threads WHERE attached_thread_parent_id IS NOT NULL').all()) {
+        if (attachedParents.has(row.id) && attachedParents.get(row.id)!==row.attached_thread_parent_id) throw new Error('Conflicting persistent side-chat relation');
+        attachedParents.set(row.id,row.attached_thread_parent_id);
+      }
+    }
+
     return {
       observedAt: new Date().toISOString(),
       identities,
       runtime: { connected: false, canSwitch: false, reason: '运行时身份接口尚未接入' },
       sessions: rows.map(x => ({
         id: x.id, title: (x.name || x.title || '未命名会话').slice(0, 160), provider: x.model_provider,
+        attachedToThreadId: attachedParents.get(x.id)||null,
         model: x.model || '', cwd: x.cwd, updatedAt: x.updated_at, archived: Boolean(x.archived),
         // A provider string or creator_account_id does not prove the currently active account.
         identityId: bindings.get(x.id)?.identityId||null,

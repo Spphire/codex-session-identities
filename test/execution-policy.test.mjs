@@ -22,8 +22,8 @@ test('permissions default to YOLO, persist across readers and fence stale concur
 test('permission control preserves non-permission data and native managed requirements',()=>{
   const request={id:4,method:'turn/start',params:{threadId:'test',model:'keep-model',input:[{type:'text',text:'keep-input'}],permissions:':workspace',sandboxPolicy:{type:'readOnly'}}};
   const result=control.applyPolicy(request,{mode:'yolo',sandboxMode:'danger-full-access',approvalPolicy:'never'});
-  assert.equal(result.params.approvalPolicy,'never');assert.deepEqual(result.params.sandboxPolicy,{type:'dangerFullAccess'});
-  assert.equal(result.params.permissions,undefined);assert.equal(result.params.model,'keep-model');assert.deepEqual(result.params.input,request.params.input);
+  assert.equal(result.params.approvalPolicy,'never');assert.equal(result.params.sandboxPolicy,undefined);
+  assert.equal(result.params.permissions,':danger-full-access');assert.equal(result.params.model,'keep-model');assert.deepEqual(result.params.input,request.params.input);
   assert.equal(request.params.permissions,':workspace');
   assert.equal(control.applyPolicy({method:'thread/identity/set',params:{identityId:'unchanged'}},{}).params.identityId,'unchanged');
   assert.throws(()=>control.assertAllowed('yolo',{allowedSandboxModes:['workspace-write']}),/组织策略/);

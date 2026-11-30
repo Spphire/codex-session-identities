@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {repairBrowserRuntime} from '../repair-browser-runtime.mjs';
 test('browser paths follow only the matching official runtime and preserve custom config and authorization',async()=>{
   const root=await mkdtemp(join(tmpdir(),'browser-paths-'));
@@ -34,6 +35,13 @@ test('browser paths follow only the matching official runtime and preserve custo
     assert.equal(official.bootstrapOwner,'official-plugin');assert.equal(official.bootstrapConfigured,false);
     const officialConfig=await readFile(file,'utf8');assert.match(officialConfig,/args=\[\]/);assert.doesNotMatch(officialConfig,/CUA_REPL_ENABLED_SURFACES/);assert.ok(officialConfig.includes("BROWSER_USE_ACCESS_PIPE_PATH='leave-auth-as-is'"));
     assert.equal((await repairBrowserRuntime(options)).changed,false);
+    const guardedPlugin={mcpServers:{cua_repl:{command:join(runtime,'bin','node.exe'),args:['--import',pathToFileURL(join(officialPlugin,'require-browser-access.mjs')).href,wrapper],env:{CUA_REPL_NODE_REPL_PATH:join(runtime,'bin','node_repl.exe'),CUA_REPL_ENABLED_SURFACES:'browser,computer'}}}};
+    await writeFile(join(officialPlugin,'.mcp.json'),JSON.stringify(guardedPlugin));
+    await writeFile(file,legacy);
+    const guarded=await repairBrowserRuntime(options);
+    assert.equal(guarded.bootstrapOwner,'official-plugin');
+    assert.equal(guarded.bootstrapConfigured,false);
+    assert.doesNotMatch(await readFile(file,'utf8'),/CUA_REPL_ENABLED_SURFACES/);
   }finally{await rm(root,{recursive:true,force:true})}
 });
 

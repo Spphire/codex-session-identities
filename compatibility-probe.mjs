@@ -6,6 +6,7 @@ import {readFile,writeFile,mkdir,mkdtemp,rename,rm} from 'node:fs/promises';
 import {join,resolve,dirname,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {executionProbe} from './execution-probe.mjs';
+import {attachedThreadProbe} from './attached-thread-probe.mjs';
 const machineJson=value=>JSON.stringify(value).replace(/[\u007f-\uffff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
 
 export async function protocolProbe(executable,home,version,args=['--listen','stdio://'],desktopOverrides=false) {
@@ -61,8 +62,8 @@ export function startupPolicyProbe(originalCli,adapter,home){
   return {supported:true,checks:['desktop-startup-policy']};
 }
 export async function installationFingerprint(root,config){
-  const paths=[config.desktopExe,config.originalCodexExe,config.appServerExe,...(config.backendRuntimeManifest?[config.backendRuntimeManifest]:[]),...['node.exe','codex-identity.exe','runtime-bridge.cjs','bridge-policy.cjs','identity-contract.cjs','runtime-companions.cjs','execution-probe.mjs','repair-browser-runtime.mjs','stdio-client.mjs','client-version-compat.cjs','feature-config-compat.cjs','ensure-provider-aliases.mjs','official-profile-credential.mjs','codex-identity-credential.exe','api-identities.mjs','model-catalog-compat.cjs','execution-policy.cjs','bridge-client.mjs','runtime-status.mjs','Launch-Codex.ps1','launcher-permissions.ps1','launch-process.ps1','package-launch-helper.ps1','resolve-installation.ps1','runtime-bundle.ps1','compatibility-probe.mjs','Test-DesktopCompatibility.ps1',...['codex-code-mode-host.exe','codex-command-runner.exe','codex-windows-sandbox-setup.exe'].map(name=>join(dirname(config.appServerExe),name))].map(name=>resolve(root,name))];
-  const hash=createHash('sha256');for(const path of paths)hash.update(JSON.stringify([resolve(path),await digest(path)]));return hash.digest('hex');
+  const paths=[config.desktopExe,config.originalCodexExe,config.appServerExe,...(config.backendRuntimeManifest?[config.backendRuntimeManifest]:[]),...['node.exe','codex-identity.exe','runtime-bridge.cjs','bridge-policy.cjs','identity-contract.cjs','runtime-companions.cjs','execution-probe.mjs','attached-thread-probe.mjs','repair-browser-runtime.mjs','stdio-client.mjs','client-version-compat.cjs','feature-config-compat.cjs','ensure-provider-aliases.mjs','official-profile-credential.mjs','codex-identity-credential.exe','api-identities.mjs','model-catalog-compat.cjs','execution-policy.cjs','bridge-client.mjs','runtime-status.mjs','Launch-Codex.ps1','launcher-permissions.ps1','launch-process.ps1','package-launch-helper.ps1','resolve-installation.ps1','runtime-bundle.ps1','compatibility-probe.mjs','Test-DesktopCompatibility.ps1',...['codex-code-mode-host.exe','codex-command-runner.exe','codex-windows-sandbox-setup.exe'].map(name=>join(dirname(config.appServerExe),name))].map(name=>resolve(root,name))];
+  const hash=createHash('sha256');hash.update(JSON.stringify({attachedThreadsRevision:config.attachedThreadsRevision??0}));for(const path of paths)hash.update(JSON.stringify([resolve(path),await digest(path)]));return hash.digest('hex');
 }
 
 async function main(){
@@ -84,7 +85,8 @@ async function main(){
     const adapter=await protocolProbe(join(root,'codex-identity.exe'),home,match[1],['app-server','--listen','stdio://'],true);
     const startup=startupPolicyProbe(config.originalCodexExe,join(root,'codex-identity.exe'),home);
     const execution=await executionProbe(join(root,'codex-identity.exe'),home);
-    report={...backend,inferenceRequests:execution.modelRequests,adapterChecks:[...adapter.checks,...startup.checks,...execution.checks],executionModelRequests:execution.modelRequests,externalModelRequests:0,startupPolicySupported:startup.supported,fingerprint,cliVersion:match[1],scope:'backend-adapter-startup-and-real-execution',testedAt:new Date().toISOString(),cached:false};
+    const attachedThreads=config.attachedThreadsRevision===1?await attachedThreadProbe(config.appServerExe,home):null;
+    report={...backend,attachedThreads,inferenceRequests:execution.modelRequests+(attachedThreads?.modelRequests??0),adapterChecks:[...adapter.checks,...startup.checks,...execution.checks],executionModelRequests:execution.modelRequests,externalModelRequests:0,startupPolicySupported:startup.supported,fingerprint,cliVersion:match[1],scope:'backend-adapter-startup-and-real-execution',testedAt:new Date().toISOString(),cached:false};
   }catch(error){report={passed:false,fingerprint,testedAt:new Date().toISOString(),error:error.message};process.exitCode=1}
   finally{if(!resolve(home).startsWith(resolve(diagnostics)+sep))throw new Error('Probe cleanup escaped diagnostics directory');await rm(home,{recursive:true,force:true,maxRetries:10,retryDelay:100})}
   const temporary=statusPath+'.'+process.pid+'.tmp';await writeFile(temporary,JSON.stringify(report,null,2));await rename(temporary,statusPath);

@@ -16,6 +16,9 @@ import {ToolHealth} from './tool-health.mjs';
 import {BrowserHealth} from './browser-health.mjs';
 import {inspectDesktopBrowser} from './desktop-browser-health.mjs';
 import {TerminalSwitch} from './terminal-switch.mjs';
+import {ComputeUseHealth} from './compute-use-health.mjs';
+import {ContextHandoff} from './context-handoff.mjs';
+import {EncryptedHistoryIndex} from './encrypted-history.mjs';
 import {addApiIdentity} from './api-identities.mjs';
 import {hasPanelAccess,isPanelJsonRequest,readJsonBody,readRequestBody,writeJson} from './panel-http.mjs';
 
@@ -26,21 +29,26 @@ export function panelServer({ codexDirectory, switcherDirectory, originalCodexEx
   const bridge = providedBridge || new BridgeClient(codexDirectory);
   const toolHealth=new ToolHealth(bridge);
   const browserHealth=new BrowserHealth(bridge,{desktopHealth:inspectDesktopBrowser});
+  const computeUseHealth=new ComputeUseHealth(bridge);
+  const encryptedHistory=new EncryptedHistoryIndex(codexDirectory);
   let executionPolicy;
   const permissionStore=()=>executionPolicy??=new permissionControl.ExecutionPolicy(codexDirectory);
   async function permissionsView(){
-    const saved=permissionStore().read();let runtimeSupported=false;
-    if((await bridge.connect()).connected){try{const live=await bridge.call('bridge/permissions/read',{},2000);runtimeSupported=live.supported===true&&live.revision===saved.revision;}catch{}}
-    return {...saved,runtimeSupported,effectiveFrom:'next-turn'};
+    const saved=permissionStore().read();let runtimeSupported=false;let observedThreads=[];
+    if((await bridge.connect()).connected){try{const live=await bridge.call('bridge/permissions/read',{},2000);runtimeSupported=live.supported===true&&live.revision===saved.revision;observedThreads=live.observedThreads??[];}catch{}}
+    return {...saved,runtimeSupported,observedThreads,effectiveFrom:'next-turn'};
   }
   let coordinator=existsSync(join(codexDirectory,'session-identities','panel-bindings.sqlite'))?new SwitchCoordinator(codexDirectory,bridge):null;
   const terminalSwitch=new TerminalSwitch(bridge,()=>coordinator);
+  const contextHandoff=new ContextHandoff(codexDirectory,bridge,()=>coordinator);
   const observed=new Map();
   let writes=Promise.resolve();
   const exclusive=operation=>{const next=writes.then(operation);writes=next.catch(()=>{});return next;};
   const files = new Map([
     ['/', ['index.html', 'text/html; charset=utf-8']],
     ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+    ['/identity-status.js', ['identity-status.js', 'text/javascript; charset=utf-8']],
+    ['/encrypted-history.js', ['encrypted-history.js', 'text/javascript; charset=utf-8']],
     ['/recovery-controls.js', ['recovery-controls.js', 'text/javascript; charset=utf-8']],
     ['/style.css', ['style.css', 'text/css; charset=utf-8']],
     ['/icon.svg', ['icon.svg', 'image/svg+xml']],
@@ -57,6 +65,19 @@ export function panelServer({ codexDirectory, switcherDirectory, originalCodexEx
       if(!hasPanelAccess(req,accessToken)){json(401,{error:'面板访问未授权'});return;}
     }
     try {
+      if(['/api/context-handoff/prepare','/api/context-handoff/confirm'].includes(req.url)){
+        if(req.method!=='POST'){json(405,{error:'请使用面板交接操作。'});return;}
+        if(!isPanelJsonRequest(req,host)){json(403,{error:'仅接受面板内操作'});return;}
+        try{const input=await readJsonBody(req,150000);json(200,await exclusive(()=>req.url.endsWith('/prepare')?contextHandoff.prepare(input):contextHandoff.confirm(input)))}catch(error){json(error.statusCode===413?413:409,{error:error.message})}return;
+      }
+      if(req.url==='/api/encrypted-history/rescan'){
+        if(req.method!=='POST'){json(405,{error:'请使用面板重新检查。'});return;}
+        if(!isPanelJsonRequest(req,host)){json(403,{error:'仅接受面板内操作'});return;}
+        const input=await readJsonBody(req,4096),catalog=readCatalog(codexDirectory,switcherDirectory);
+        if(!catalog.sessions.some(s=>s.id===input.threadId)){json(400,{error:'无效的会话'});return;}
+        encryptedHistory.schedule(catalog.sessions);encryptedHistory.rescan(input.threadId);
+        json(202,encryptedHistory.view(input.threadId));return;
+      }
       if(req.url==='/api/identities/add-api'){
         if(req.method!=='POST'){json(405,{error:'请使用面板添加 API 身份。'});return;}
         if(!isPanelJsonRequest(req,host)){json(403,{error:'仅接受面板内操作'});return;}
@@ -75,9 +96,16 @@ export function panelServer({ codexDirectory, switcherDirectory, originalCodexEx
         if(req.url==='/api/browser/recover'){
           try{json(200,await exclusive(()=>browserHealth.recover(input)));}catch(error){json(409,{error:error.message});}return;
         }
+        if(req.url==='/api/browser/register'){
+          try{json(200,await exclusive(()=>browserHealth.recover({...input,register:true})));}catch(error){json(409,{error:error.message});}return;
+        }
         if(req.url==='/api/tools/diagnose'){json(200,await toolHealth.diagnose(input.threadId));return;}
         if(req.url==='/api/tools/recover'){
           try{json(200,await exclusive(()=>toolHealth.recover(input)));}catch(error){json(409,{error:error.message});}return;
+        }
+        if(req.url==='/api/tools/compute-use/diagnose'){json(200,await computeUseHealth.diagnose(input.threadId));return;}
+        if(req.url==='/api/tools/compute-use/recover'){
+          try{json(200,await exclusive(()=>computeUseHealth.recover(input)));}catch(error){json(409,{error:error.message});}return;
         }
         json(404,{error:'未知操作'});return;
       }
@@ -141,11 +169,13 @@ export function panelServer({ codexDirectory, switcherDirectory, originalCodexEx
       }
       if (req.url === '/api/state') {
         const state = readCatalog(codexDirectory, switcherDirectory);
+        encryptedHistory.schedule(state.sessions);
         state.runtime = await bridge.connect();
         for(const session of state.sessions){
           const cached=observed.get(session.id);
           if(state.runtime.connected && cached?.pid===state.runtime.pid && cached.identity.revision===session.identityRevision){session.identityId=cached.identity.identityId;session.identityState=cached.identity.verified?'verified':cached.identity.identityId?'configured':'unbound';}
           session.queue=coordinator?.view(session.id)||null;
+          session.encryptedHistory=encryptedHistory.view(session.id);
         }
         json(200, state);
         return;
@@ -167,7 +197,7 @@ export function panelServer({ codexDirectory, switcherDirectory, originalCodexEx
       json(error.statusCode||500, { error: error instanceof SyntaxError?'请求格式无效':String(error.message || '身份操作失败') });
     }
   });
-  server.on('close',()=>{usage.close();coordinator?.close();bridge.close();executionPolicy?.close();void login.cancel().catch(()=>{});});
+  server.on('close',()=>{encryptedHistory.close();usage.close();coordinator?.close();bridge.close();executionPolicy?.close();void login.cancel().catch(()=>{});});
   Object.defineProperty(server,'identityAccessToken',{value:accessToken});
   return server;
 }

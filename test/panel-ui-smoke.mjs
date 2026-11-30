@@ -95,7 +95,7 @@ try{
   await page.getByRole('button',{name:'确认强制停止并完成切换',exact:true}).click();await forceResponse;
   await page.waitForFunction(()=>!document.querySelector('#force-dialog').open);
   assert.equal(forceConfirmations,1);assert.equal(forcePrepares,3);
-  await page.route('**/api/browser/diagnose',route=>route.fulfill({json:{threadId:id,status:'ready',message:'已有侧边浏览器配置',confirmation:'browser-ticket'}}));
+  await page.route('**/api/browser/diagnose',route=>route.fulfill({json:{threadId:id,status:'ready',canRecover:true,message:'已有侧边浏览器配置',confirmation:'browser-ticket'}}));
   let browserReloads=0;
   await page.route('**/api/browser/recover',async route=>{assert.equal(route.request().postDataJSON().threadId,id);browserReloads++;await route.fulfill({json:{threadId:id,status:'queued',message:'已请求重新连接此会话的工具宿主'}});});
   assert.equal(await page.locator('#recover-browser').isDisabled(),true);
@@ -142,7 +142,7 @@ try{
   await page.waitForFunction(()=>document.querySelector('#switch-reason').textContent.includes('清理阻塞'));
   assert.equal(await page.locator('#cancel-switch').isDisabled(),true);
   while(!finishForce)await new Promise(r=>setTimeout(r,10));
-  finishForce();await page.waitForFunction(()=>document.querySelector('#switch-reason').textContent==='已生效');
+  finishForce();await page.waitForFunction(()=>document.querySelector('#switch-reason').textContent==='身份已加载；模型请求尚未验证');
   assert.equal(forceConfirmations,2);
   pending=true;fullForce=false;
   wait={reason:'backend_busy',threadId:null,terminalCount:0};
@@ -161,8 +161,17 @@ try{
   await page.getByRole('button',{name:'移除 Synthetic gateway',exact:true}).click();
   await page.waitForFunction(()=>document.querySelectorAll('#identities li').length===1);
   await page.reload();await page.waitForFunction(()=>document.querySelectorAll('#identities li').length===1);
+
+  const sideDb=new DatabaseSync(join(home,'state_5.sqlite'));
+  sideDb.exec('CREATE TABLE identity_attached_threads(thread_id TEXT PRIMARY KEY,parent_id TEXT)');
+  sideDb.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?,?)').run(related,'Attached fixture side chat','openai','test-model','C:/synthetic',2,0);
+  sideDb.prepare('INSERT INTO identity_attached_threads VALUES(?,?)').run(related,id);sideDb.close();
+  await page.getByRole('button',{name:'刷新',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('#rows').textContent.includes('侧聊 · 主聊天：Updated synthetic chat'));
+  assert.equal(await page.locator('#rows tr').count(),2,'Panel keeps attached children available for independent identity switching');
+  await page.screenshot({path:join(output,'attached-side-chat.png'),fullPage:true});
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({passed:true,switchBlockerReasons:true,relatedThreadLink:true,legacyBackendFallback:true,yoloTogglePersists:true,officialUsage:true,deduplicated:true,usedRemovalDisabled:true,unusedRemovalPersists:true,desktopMobile:true}));
+  console.log(JSON.stringify({passed:true,attachedSideChatLabel:true,switchBlockerReasons:true,relatedThreadLink:true,legacyBackendFallback:true,yoloTogglePersists:true,officialUsage:true,deduplicated:true,usedRemovalDisabled:true,unusedRemovalPersists:true,desktopMobile:true}));
 }finally{
   await browser?.close();await new Promise(resolve=>server.close(resolve));rmSync(home,{recursive:true,force:true});
 }

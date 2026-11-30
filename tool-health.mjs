@@ -28,7 +28,7 @@ export class ToolHealth {
         seen.add(cursor);
       }while(cursor!==null);
       if(this.bridge.status().pid!==report.pid||!this.bridge.status().connected)throw new Error('changed');
-      report.status='observed';report.message='已读取该会话的 MCP 工具目录；未运行工具或发送模型请求。';
+      report.status='observed';report.message=report.servers.some(server=>server.name==='cua_repl'&&server.runtimeStatus==='disabled')?'此会话的侧边浏览器工具已禁用。通用 MCP 重载不保证恢复，请使用“检查侧边浏览器”区分配置修复与连接重试。':'已读取该会话的 MCP 工具目录；未运行工具或发送模型请求。';
       const confirmation=randomBytes(24).toString('hex');
       for(const [key,value] of this.tickets)if(value.until<Date.now())this.tickets.delete(key);
       if(this.tickets.size>=100)this.tickets.delete(this.tickets.keys().next().value);

@@ -19,11 +19,21 @@ export async function inspectDesktopBrowser({logsRoot=process.env.LOCALAPPDATA&&
     for(const item of files){
       const handle=await open(item.file,'r');
       try{
-        const {size,mtimeMs}=await handle.stat(),limit=262144;
-        const head=Buffer.alloc(Math.min(size,limit));await handle.read(head,0,head.length,0);
-        let content=head.toString();
-        if(size>limit){const tail=Buffer.alloc(Math.min(size-limit,limit));await handle.read(tail,0,tail.length,size-tail.length);content+='\n'+tail.toString()}
-        evidence.push({...item,mtimeMs,ready:/browser-use native pipe listening|browser_use_iab_backend_startup_ready/.test(content),timeout:/Timed out while fetching post-login Statsig bootstrap/.test(content),unavailable:/bundled_plugins_reconcile_skipped_features_unavailable/.test(content)});
+        const {size,mtimeMs}=await handle.stat();
+        // Readiness may be in the middle of a growing log. A head/tail sample
+        // can retain an old bootstrap failure while dropping the later recovery.
+        const buffer=Buffer.alloc(65536),limit=Math.min(size,32*1024*1024);
+        let offset=0,carry='',ready=false,timeout=false,unavailable=false;
+        while(offset<limit&&!ready){
+          const {bytesRead}=await handle.read(buffer,0,Math.min(buffer.length,limit-offset),offset);
+          if(!bytesRead)break;
+          offset+=bytesRead;const content=carry+buffer.subarray(0,bytesRead).toString();
+          ready=/browser-use native pipe listening|browser_use_iab_backend_startup_ready/.test(content);
+          timeout||=/Timed out while fetching post-login Statsig bootstrap/.test(content);
+          unavailable||=/bundled_plugins_reconcile_skipped_features_unavailable/.test(content);
+          carry=content.slice(-256);
+        }
+        evidence.push({...item,mtimeMs,ready,timeout:offset>=size&&timeout,unavailable:offset>=size&&unavailable});
       }finally{await handle.close()}
     }
     evidence.sort((a,b)=>b.mtimeMs-a.mtimeMs);

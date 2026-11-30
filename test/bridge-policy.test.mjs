@@ -18,10 +18,20 @@ test('extracted panel policy preserves v0.1.12 routing and denials across featur
     const options={ready,integrationTests,identityForceRevision};
     for(const method of methods)for(const p of params)for(const id of [null,0,'panel:1']){
       const request={id,method,params:p};
-      assert.deepEqual(panelRequestPolicy(request,options),legacyPolicy(request,options),JSON.stringify({request,options}));
+      const actual=panelRequestPolicy(request,options);
+      if(method==='bridge/tools/capabilities'&&actual.action==='reply'){assert.equal(actual.result.serverStatusScope,'published-server');delete actual.result.serverStatusScope;}
+      assert.deepEqual(actual,legacyPolicy(request,options),JSON.stringify({request,options}));
     }
   }
 });
 test('JSON primitives cannot crash an authenticated panel connection',()=>{
   for(const value of [null,false,0,'text',[]])assert.equal(panelRequestPolicy(value,{ready:true}).action,'reject');
+});
+test('browser registration and published snapshot reads retain narrow parameter validation',()=>{
+  const options={ready:true};
+  assert.equal(panelRequestPolicy({id:1,method:'thread/browser/register',params:{threadId}},options).action,'forward');
+  assert.equal(panelRequestPolicy({id:1,method:'thread/browser/register',params:{threadId,command:'arbitrary'}},options).action,'reject');
+  const params={threadId,detail:'toolsAndAuthOnly',limit:100,cursor:null,serverName:'cua_repl'};
+  assert.equal(panelRequestPolicy({id:1,method:'mcpServerStatus/list',params},options).action,'forward');
+  assert.equal(panelRequestPolicy({id:1,method:'mcpServerStatus/list',params:{...params,serverName:'arbitrary'}},options).action,'reject');
 });

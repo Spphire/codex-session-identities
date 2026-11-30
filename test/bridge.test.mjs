@@ -9,6 +9,20 @@ import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { BridgeClient } from '../bridge-client.mjs';
+import { StdioClient } from '../stdio-client.mjs';
+
+test('late replies after bridge timeout are discarded while subsequent RPC remains usable',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'identity-late-reply-'));
+  await copyBridgeFixture(directory);
+  const stub=`require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const v=JSON.parse(line);if(v.id==null)return;setTimeout(()=>process.stdout.write(JSON.stringify({id:v.id,result:{ok:true}})+'\\n'),v.method==='slow'?250:0);});`;
+  await writeFile(join(directory,'app-server'),stub);
+  const client=new StdioClient(process.execPath,[join(directory,'runtime-bridge.cjs'),'app-server'],{cwd:directory,env:{...process.env,CODEX_HOME:directory,IDENTITY_PATCHED_CODEX:process.execPath,IDENTITY_BRIDGE_REQUEST_TIMEOUT_MS:'100'}});
+  t.after(async()=>{await client.close();await rm(directory,{recursive:true,force:true});});
+  await client.initialize();await assert.rejects(()=>client.call('slow',{}),/超时/);
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.equal(client.events.some(event=>String(event.id).startsWith('identity-bridge:')),false);
+  assert.deepEqual(await client.call('quick',{}),{ok:true});
+});
 
 async function until(operation) {
   const deadline=Date.now()+8000;
@@ -25,7 +39,7 @@ for(const forceEnabled of [false,true])test(`bridge authenticates and validates 
   const directory=await mkdtemp(join(tmpdir(),'identity-bridge-'));
   await copyBridgeFixture(directory,[]);
   await writeFile(join(directory,'runtime-config.json'),JSON.stringify({identityForceRevision:forceEnabled?1:0}));
-  const stub=`const r=require('node:readline').createInterface({input:process.stdin});r.on('line',line=>{const v=JSON.parse(line);if(v.id!=null)process.stdout.write(JSON.stringify({id:v.id,result:{method:v.method,params:v.params}})+'\\n');});`;
+  const stub=`const r=require('node:readline').createInterface({input:process.stdin});r.on('line',line=>{const v=JSON.parse(line);if(v.method==='fixture/emit')for(const event of v.params.events)process.stdout.write(JSON.stringify(event)+'\\n');if(v.id!=null)process.stdout.write(JSON.stringify({id:v.id,result:{method:v.method,params:v.params}})+'\\n');});`;
   await writeFile(join(directory,'app-server'),stub);
   const child=spawn(process.execPath,[join(directory,'runtime-bridge.cjs'),'app-server','--analytics-default-enabled'],{
     cwd:directory,env:{...process.env,CODEX_HOME:directory,IDENTITY_PATCHED_CODEX:process.execPath},windowsHide:true,stdio:['pipe','pipe','pipe'],
@@ -76,6 +90,17 @@ for(const forceEnabled of [false,true])test(`bridge authenticates and validates 
   await assert.rejects(()=>connector.call('thread/browser/reload',{threadId:'01a16269-6419-7f33-9843-93c35da768cb',env:{}}),/Invalid tool/);
   assert.deepEqual((await connector.call('thread/browser/read',{threadId:'01a16269-6419-7f33-9843-93c35da768cb'})).params,{threadId:'01a16269-6419-7f33-9843-93c35da768cb'});
   await assert.rejects(()=>connector.call('mcpServerStatus/list',{}),/Invalid tool/);
+  const lifecycle=[];connector.on('lifecycle',event=>lifecycle.push(event));
+  const events=[
+    {method:'turn/started',params:{threadId:terminalThread,turn:{id:'turn'}}},
+    {method:'item/agentMessage/delta',params:{threadId:terminalThread,turnId:'turn',delta:'PRIVATE_MODEL_TEXT'}},
+    {method:'item/agentMessage/delta',params:{threadId:terminalThread,turnId:'turn',delta:'PRIVATE_MODEL_TEXT_AGAIN'}},
+    {method:'turn/completed',params:{threadId:terminalThread,turn:{id:'turn',status:'completed'}}},
+  ];
+  child.stdin.write(JSON.stringify({id:91,method:'fixture/emit',params:{events}})+'\n');
+  await until(()=>lifecycle.some(e=>e.method==='turn/completed'));
+  assert.deepEqual(lifecycle.map(e=>e.method),['turn/started','bridge/inference/observed','turn/completed']);
+  assert.doesNotMatch(JSON.stringify(lifecycle),/PRIVATE_MODEL_TEXT|delta/);
   await assert.rejects(()=>connector.call('config/mcpServer/reload',{threadId:'synthetic'}),/Invalid tool/);
   assert.equal((await connector.call('config/mcpServer/reload',{})).method,'config/mcpServer/reload');
   assert.doesNotMatch(JSON.stringify(connector.status()),new RegExp(descriptor.token));

@@ -10,6 +10,10 @@ try{
     $info=New-Object Diagnostics.ProcessStartInfo
     $info.FileName=$request.desktopExe;$info.Arguments=$request.arguments;$info.WorkingDirectory=$request.installation;$info.UseShellExecute=$false
     if($request.probe){$info.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden}
+    if (!$request.probe) {
+        . (Join-Path $PSScriptRoot 'launch-process.ps1')
+        Set-IdentityLauncherMemoryPriority
+    }
     $process=[Diagnostics.Process]::Start($info)
     $result=@{started=$true;processId=$process.Id;method='registered-package-context'}
 }catch{

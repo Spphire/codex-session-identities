@@ -39,7 +39,11 @@ function applyPolicy(message,current){
   const sandbox=current.mode==='yolo'?{type:'dangerFullAccess'}:{type:'workspaceWrite',writableRoots:[],networkAccess:false,excludeTmpdirEnvVar:false,excludeSlashTmp:false};
   // Native profile selectors and raw sandbox overrides are mutually exclusive.
   delete params.permissions;delete params.permissionProfile;
-  if(start){params.sandbox=current.sandboxMode;delete params.sandboxPolicy;}
+  if(current.mode==='yolo' && method!=='command/exec'){
+    // Use the native named profile for settings retained by the backend.
+    delete params.sandbox;delete params.sandboxPolicy;
+    params.permissions=':danger-full-access';
+  }else if(start){params.sandbox=current.sandboxMode;delete params.sandboxPolicy;}
   else{params.sandboxPolicy=sandbox;delete params.sandbox;}
   if(method!=='command/exec')params.approvalPolicy=current.approvalPolicy;
   return {...message,params};

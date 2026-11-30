@@ -71,7 +71,7 @@ export class BridgeClient extends EventEmitter {
       if(message.protocol===1 && typeof message.ready==='boolean'){
         this.ready=message.ready;this.reason=message.ready?'已连接身份后端':'等待桌面初始化后端';continue;
       }
-      if(message.id==null&&['turn/completed','thread/status/changed','thread/started'].includes(message.method)){
+      if(message.id==null&&['turn/started','turn/completed','thread/status/changed','thread/started','bridge/inference/observed'].includes(message.method)){
         this.emit('lifecycle',message);continue;
       }
       const pending=this.pending.get(message.id);if(!pending)continue;

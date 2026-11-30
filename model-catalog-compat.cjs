@@ -1,5 +1,5 @@
 'use strict';
-const fs = require('node:fs');
+const fs = require('node:fs/promises');
 const path = require('node:path');
 
 function validParams(params) {
@@ -29,12 +29,26 @@ function mergePage(native, original, params={}) {
 }
 
 class InstalledModelCatalog {
-  constructor(executable,args,home){this.executable=executable;this.args=args;this.home=home;this.cached=null;this.pending=null;this.client=null;this.cleanup=null;this.closed=false;}
+  constructor(executable,args,home,env=process.env){this.executable=executable;this.args=args;this.home=home;this.env=env;this.cached=null;this.pending=null;this.client=null;this.cleanup=null;this.closed=false;}
+  async getWithin(timeoutMs){
+    let timer;
+    try{return await Promise.race([this.get(),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),timeoutMs);})]);}
+    finally{clearTimeout(timer);}
+  }
   async get(){
     if(this.closed)return null;
     const files=[this.executable,path.join(this.home,'config.toml'),path.join(this.home,'auth.json')];
-    const stamp=files.map(file=>{try{const s=fs.statSync(file);return `${s.size}:${s.mtimeMs}`;}catch{return 'missing';}}).join('|');
-    if(this.cached?.stamp===stamp && Date.now()-this.cached.time<30000)return this.cached.models;
+    const stamps = await Promise.all(files.map(async file => {
+      try {
+        const stat = await fs.stat(file);
+        return `${stat.size}:${stat.mtimeMs}`;
+      } catch {
+        return 'missing';
+      }
+    }));
+    if (this.closed) return null;
+    const stamp = stamps.join('|');
+    if(this.cached?.stamp===stamp && Date.now()-this.cached.time<300000)return this.cached.models;
     if(this.pending)return this.pending;
     this.pending=this.fetch().then(models=>{
       this.cached={stamp,time:Date.now(),models};return models;
@@ -47,7 +61,7 @@ class InstalledModelCatalog {
     await this.cleanup;
     const {StdioClient}=await import('./stdio-client.mjs');
     if(this.closed)return null;
-    const client=new StdioClient(this.executable,this.args,{env:{...process.env,CODEX_HOME:this.home}});
+    const client=new StdioClient(this.executable,this.args,{env:{...this.env,CODEX_HOME:this.home}});
     this.client=client;
     const deadline=setTimeout(()=>client.child.kill(),15000);
     try{

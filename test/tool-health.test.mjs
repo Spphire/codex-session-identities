@@ -60,7 +60,7 @@ test('tool HTTP endpoints require panel token, origin and explicit recovery conf
 
 test('sidebar browser recovery targets one loaded idle thread, uses existing authorization and fences replay/backend changes',async()=>{
   const bridge=fixture();let status='ready';
-  bridge.call=async(method,params)=>{bridge.calls.push({method,params});if(method==='mcpServerStatus/list')return {data:[{name:'node_repl',runtimeStatus:'connected',tools:{browser:{}}}],nextCursor:null};return{threadId:params.threadId,revision:1,status:method==='thread/browser/reload'&&status==='ready'?'queued':status};};
+  bridge.call=async(method,params)=>{bridge.calls.push({method,params});if(method==='mcpServerStatus/list')return {data:[{name:'node_repl',runtimeStatus:'connected',tools:{browser:{description:'Use cua.getTab for iab'}}}],nextCursor:null};return{threadId:params.threadId,revision:1,status:method==='thread/browser/reload'&&status==='ready'?'queued':status};};
   const health=new BrowserHealth(bridge);let report=await health.diagnose(id);
   assert.equal(report.status,'ready');
   const result=await health.recover({threadId:id,confirmation:report.confirmation});assert.equal(result.status,'queued');
@@ -79,15 +79,45 @@ test('failed browser diagnostics distinguish unavailable transport from unsuppor
   assert.equal((await new BrowserHealth(bridge).diagnose(id)).status,'unsupported');
 });
 
-test('browser health observes host failure, disabled legacy host, recovery and pending discovery without exposing errors',async()=>{
-  const bridge=fixture();let node={name:'node_repl',runtimeStatus:'failed',tools:{},toolsError:'secret token'};
-  bridge.call=async(method,params)=>method==='thread/browser/read'?{revision:1,threadId:params.threadId,status:'ready'}:{data:[node,{name:'cua_repl',runtimeStatus:'disabled',toolsError:'legacy'}],nextCursor:null};
-  const health=new BrowserHealth(bridge);let result=await health.diagnose(id);
-  assert.equal(result.connectionState,'failed');assert.match(result.message,/启动失败/);assert.ok(result.confirmation);assert.doesNotMatch(JSON.stringify(result),/secret|token|legacy/);
-  node={name:'node_repl',runtimeStatus:'connected',tools:{one:{}}};result=await health.diagnose(id);
-  assert.equal(result.connectionState,'connected');assert.match(result.message,/已连接/);
-  assert.equal(result.browserInstructionsAvailable,false);assert.equal(result.pageAccessVerified,false);assert.match(result.message,/未返回浏览器初始化说明/);
-  node.tools={js:{description:'Use cua.getTab for iab'}};result=await health.diagnose(id);assert.equal(result.browserInstructionsAvailable,true);assert.match(result.message,/初始化说明已就绪/);assert.equal(result.pageAccessVerified,false);
-  node={name:'node_repl',runtimeStatus:'starting',tools:{}};result=await health.diagnose(id);
-  assert.equal(result.status,'reconnecting');assert.equal(result.confirmation,undefined);
+test('browser diagnosis prefers modern host, distinguishes missing instructions and only retries real browser hosts',async()=>{
+  const bridge=fixture();let node={name:'node_repl',runtimeStatus:'connected',tools:{js:{}}};let modern={name:'cua_repl',runtimeStatus:'disabled',tools:{}};
+  bridge.call=async(method,params)=>method==='thread/browser/read'?{revision:1,threadId:params.threadId,status:'ready'}:{data:modern?[node,modern]:[node],nextCursor:null};
+  const health=new BrowserHealth(bridge);let report=await health.diagnose(id);
+  assert.equal(report.status,'staleConfiguration');assert.equal(report.connectionState,'disabled');assert.equal(report.confirmation,undefined);assert.equal(report.canRecover,false);
+  modern=undefined;report=await health.diagnose(id);assert.equal(report.status,'instructionsMissing');assert.equal(report.confirmation,undefined);
+  node={name:'node_repl',runtimeStatus:'failed',tools:{},toolsError:'secret token'};report=await health.diagnose(id);
+  assert.equal(report.connectionState,'failed');assert.ok(report.confirmation);assert.doesNotMatch(JSON.stringify(report),/secret|token/);
+  node={name:'node_repl',runtimeStatus:'connected',tools:{js:{description:'Use cua.getTab for iab'}}};report=await health.diagnose(id);
+  assert.equal(report.status,'ready');assert.equal(report.canRecover,true);assert.equal(report.browserInstructionsAvailable,true);assert.equal(report.pageAccessVerified,false);
+  node={name:'node_repl',runtimeStatus:'starting',tools:{}};report=await health.diagnose(id);assert.equal(report.status,'reconnecting');assert.equal(report.confirmation,undefined);
+});
+test('v2 repairable browser state permits one scoped repair and stays queued until independently observed',async()=>{
+  const bridge=fixture();let native='repairable';bridge.call=async(method,params)=>{bridge.calls.push({method,params});if(method==='thread/browser/read')return{revision:2,threadId:params.threadId,status:native};if(method==='thread/browser/reload')return{revision:2,threadId:params.threadId,status:'queued'};return{data:[{name:'cua_repl',runtimeStatus:'disabled',tools:{}}],nextCursor:null};};
+  const health=new BrowserHealth(bridge);const report=await health.diagnose(id);assert.equal(report.status,'repairable');assert.ok(report.confirmation);assert.equal(report.canRecover,true);
+  const input={threadId:id,confirmation:report.confirmation};assert.equal((await health.recover(input)).status,'queued');await assert.rejects(()=>health.recover(input));
+  assert.equal(bridge.calls.filter(x=>x.method==='thread/browser/reload').length,1);assert.equal(bridge.calls.filter(x=>x.method==='config/mcpServer/reload').length,0);
+  native='disabled';const disabled=await health.diagnose(id);assert.equal(disabled.status,'disabled');assert.equal(disabled.confirmation,undefined);
+});
+test('published browser snapshot is used and re-registration is a distinct scoped action',async()=>{
+  const bridge=fixture();bridge.call=async(method,params)=>{
+    bridge.calls.push({method,params});
+    if(method==='bridge/tools/capabilities')return{revision:1,serverStatusScope:'published-server'};
+    if(method==='mcpServerStatus/list')return{data:[{name:'cua_repl',runtimeStatus:'connected',tools:{js:{description:'Use cua.getTab for iab'}}}],nextCursor:null};
+    return{revision:3,threadId:params.threadId,status:method==='thread/browser/register'?'queued':'ready'};
+  };
+  const health=new BrowserHealth(bridge),report=await health.diagnose(id);
+  assert.equal(report.catalogScope,'published-server');assert.equal(report.canRegister,true);
+  assert.equal(bridge.calls.find(x=>x.method==='mcpServerStatus/list').params.serverName,'cua_repl');
+  const request={threadId:id,confirmation:report.confirmation,register:true};
+  assert.equal((await health.recover(request)).status,'queued');
+  assert.deepEqual(bridge.calls.at(-1),{method:'thread/browser/register',params:{threadId:id}});
+  await assert.rejects(()=>health.recover(request));
+});
+test('missing runtime status is unconfirmed rather than an endless reconnect, with v3 registration only',async()=>{
+  const bridge=fixture();let revision=3;
+  bridge.call=async(method,params)=>method==='thread/browser/read'?{revision,threadId:params.threadId,status:'ready'}:method==='bridge/tools/capabilities'?{revision:1}:{data:[{name:'cua_repl',runtimeStatus:null,tools:{}}],nextCursor:null};
+  const health=new BrowserHealth(bridge);let report=await health.diagnose(id);
+  assert.equal(report.status,'stateUnconfirmed');assert.equal(report.canRecover,false);assert.equal(report.canRegister,true);assert.ok(report.confirmation);
+  await assert.rejects(()=>health.recover({threadId:id,confirmation:report.confirmation}));
+  revision=2;report=await health.diagnose(id);assert.equal(report.canRegister,false);assert.equal(report.confirmation,undefined);
 });

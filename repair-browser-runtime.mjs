@@ -68,7 +68,11 @@ export async function repairBrowserRuntime({codexHome,resourcesDirectory,runtime
   for(const version of await readdir(pluginRoot).catch(()=>[])){
     try{
       const plugin=JSON.parse(await readFile(join(pluginRoot,version,'.mcp.json'),'utf8'))?.mcpServers?.cua_repl;
-      if(plugin?.enabled!==false&&normalized(plugin?.command)===normalized(join(runtimeBin,'node.exe'))&&plugin?.args?.length===1&&normalized(plugin.args[0])===normalized(join(runtimeBin,'node_modules','@oai','cua-repl','bin','cua-repl.mjs'))&&normalized(plugin?.env?.CUA_REPL_NODE_REPL_PATH)===normalized(join(runtimeBin,'node_repl.exe'))&&plugin?.env?.CUA_REPL_ENABLED_SURFACES?.split(',').some(value=>value.trim()==='browser'))officialPluginAvailable=true;
+      const args=plugin?.args;
+      const wrapper=normalized(join(runtimeBin,'node_modules','@oai','cua-repl','bin','cua-repl.mjs'));
+      const guard=join(pluginRoot,version,'require-browser-access.mjs');
+      const guarded=Array.isArray(args)&&args.length===3&&args[0]==='--import'&&typeof args[1]==='string'&&args[1].startsWith('file:')&&normalized(fileURLToPath(args[1]))===normalized(guard);
+      if(plugin?.enabled!==false&&normalized(plugin?.command)===normalized(join(runtimeBin,'node.exe'))&&Array.isArray(args)&&(args.length===1||guarded)&&normalized(args.at(-1))===wrapper&&normalized(plugin?.env?.CUA_REPL_NODE_REPL_PATH)===normalized(join(runtimeBin,'node_repl.exe'))&&plugin?.env?.CUA_REPL_ENABLED_SURFACES?.split(',').some(value=>value.trim()==='browser'))officialPluginAvailable=true;
     }catch{}
   }
   let serverHeader=-1,envHeader=-1,commandIndex=-1,argsIndex=-1;section='';

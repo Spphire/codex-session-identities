@@ -1,16 +1,18 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { BindingStore } from './bindings.mjs';
+import { RequestVerification } from './request-verification.mjs';
 
 export class SwitchCoordinator {
   constructor(codexDirectory, bridge) {
     const directory=join(codexDirectory,'session-identities');mkdirSync(directory,{recursive:true});
     this.store=new BindingStore(join(directory,'panel-bindings.sqlite'));this.bridge=bridge;this.inflight=new Set();this.closed=false;this.storeClosed=false;
-    this.waiting=new Map();
+    this.waiting=new Map();this.requestVerification=new RequestVerification(bridge,this.store);
     this.timer=setInterval(()=>this.tick(),2000);this.timer.unref();
     this.eventTimer=null;
-    this.onLifecycle=()=>{
+    this.onLifecycle=event=>{
       if(this.closed)return;
+      void this.requestVerification.handle(event??{}).catch(()=>{});
       clearTimeout(this.eventTimer);
       this.eventTimer=setTimeout(()=>void this.tick(),25);this.eventTimer.unref();
     };
@@ -64,7 +66,7 @@ export class SwitchCoordinator {
         this.store.acknowledge(request.threadId,runtimeId,request.desiredRevision,request.desiredIdentityId);
       } catch(error) {
         // A timeout/disconnect is ambiguous. Next poll reads the native identity before retrying.
-        if(sameRuntime() && !/超时|断开|stopped|timeout|thread changed during identity preparation/i.test(error.message))this.store.reject(request.threadId,runtimeId,request.desiredRevision,'runtime_unavailable');
+        if(sameRuntime() && !/超时|断开|stopped|timeout|thread changed during identity preparation/i.test(error.message))this.store.reject(request.threadId,runtimeId,request.desiredRevision,/encrypted_history_/.test(error.message)?'encrypted_history_incompatible':'runtime_unavailable');
       } finally {
         this.inflight.delete(request.threadId);
         const latest=this.store.read(request.threadId);
@@ -98,9 +100,9 @@ export class SwitchCoordinator {
     const state=this.store.read(threadId);const runtimeId=`runtime-${this.bridge.status().pid}`;
     const connected=this.bridge.status().connected;const waiting=this.waiting.get(threadId);
     const wait=state.pending&&!state.errorCode&&connected&&waiting?.revision===state.desiredRevision&&waiting.runtimeId===runtimeId?waiting:null;
-    return {...state,verified:state.verified&&connected&&state.runtimeId===runtimeId,inflight:this.inflight.has(threadId),wait};
+    return {...state,verified:state.verified&&connected&&state.runtimeId===runtimeId,modelRequest:this.requestVerification.view(threadId),inflight:this.inflight.has(threadId),wait};
   }
 
   closeStore(){if(!this.storeClosed){this.storeClosed=true;this.store.close();}}
-  close(){this.closed=true;clearInterval(this.timer);clearTimeout(this.eventTimer);this.bridge.removeListener?.('lifecycle',this.onLifecycle);if(!this.inflight.size)this.closeStore();}
+  close(){this.closed=true;this.requestVerification.close();clearInterval(this.timer);clearTimeout(this.eventTimer);this.bridge.removeListener?.('lifecycle',this.onLifecycle);if(!this.inflight.size)this.closeStore();}
 }

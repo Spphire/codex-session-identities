@@ -1,4 +1,6 @@
-import {createBrowserControl,createToolControl} from './recovery-controls.js';
+import {createBrowserControl,createToolControl,createComputeUseControl} from './recovery-controls.js';
+import {loadedIdentityStatus} from './identity-status.js';
+import {encryptedHistoryLabel,encryptedHistoryDetail} from './encrypted-history.js';
 const $ = id => document.getElementById(id);
 function acceptAccess(){const suppliedAccess=new URLSearchParams(location.hash.slice(1)).get('access');if(suppliedAccess&&/^[a-f0-9]{64}$/.test(suppliedAccess)){sessionStorage.setItem('identity-panel-access',suppliedAccess);history.replaceState(null,'',location.pathname+location.search);}}
 acceptAccess();
@@ -7,6 +9,8 @@ let state = null;
 let selected = null;
 const browserControl=createBrowserControl({$,apiFetch,getSelected:()=>selected});
 const toolsControl=createToolControl({$,apiFetch,getSelected:()=>selected,element});
+const computeUseControl=createComputeUseControl({$,apiFetch,getSelected:()=>selected});
+let handoffBusy=false;
 let forceBusy=false,forceExecuting=false,forceIssue=null;const forceOffered=new Set();
 async function offerForceSwitch(value,manual=false){
   const id=selected,q=value?.queue;
@@ -27,7 +31,7 @@ async function offerForceSwitch(value,manual=false){
     if(dialog.returnValue!=='force'||selected!==id)return;
     forceExecuting=true;renderDetail();
     const result=await post('confirm',{threadId:id,confirmation:prepared.confirmation});
-    $('switch-reason').textContent=result.status==='applied'&&result.verified?'新身份已核验生效。':result.status==='retrying'?'后台终端已处理，正在重新验证身份切换。':'仍有阻塞，身份尚未确认切换。';
+    $('switch-reason').textContent=result.status==='applied'&&result.verified?loadedIdentityStatus():result.status==='retrying'?'后台终端已处理，正在重新验证身份切换。':'仍有阻塞，身份尚未确认切换。';
     await loadIdentity();
   }catch(error){
     if(selected===id){forceIssue={key,message:error.message,restartRequired:/正常重启|重启.*新版|重启.*加载/.test(error.message)};$('error').textContent=error.message;$('error').hidden=false;}
@@ -44,7 +48,8 @@ function renderPermissions(){
   if(!permissions){$('yolo').disabled=true;return;}
   if(!savingPermissions)$('yolo').checked=permissions.mode==='yolo';$('yolo').disabled=savingPermissions;
   $('permission-summary').textContent=permissions.mode==='yolo'?'完整文件与网络访问 · 免命令审批':'工作区访问 · 按需审批';
-  $('permission-status').textContent=permissions.runtimeSupported?'所有本机会话及侧边聊天，下一轮生效；当前回复和已启动命令保持原权限。':'已保存；重启 Codex 后启用权限控制。';
+  const observed=permissions.observedThreads?.find(row=>row.threadId===selected);
+  $('permission-status').textContent=!permissions.runtimeSupported?'已保存；重启 Codex 后启用权限控制。':observed?.error?'当前聊天权限尚未同步：'+observed.error:observed?observed.matchesDesired?'后端已确认当前聊天的后续回合权限；正在运行的回复和命令保持原权限。':'当前聊天后端权限与设置不一致；重新打开聊天以同步。':'设置已保存，当前聊天尚未取得后端权限确认；打开聊天后验证，下一轮生效。';
 }
 async function refreshPermissions(){
   if(savingPermissions)return;
@@ -114,12 +119,16 @@ async function refreshUsage(manual=false){
   }finally{usageRefreshing=false;$('refresh-usage').disabled=false;}
 }
 function renderDetail() {
+  renderPermissions();
   const row = state?.sessions.find(x => x.id === selected);
   $('detail').hidden = !row; $('no-selection').hidden = Boolean(row);
-  toolsControl.render();browserControl.render();
+  toolsControl.render();browserControl.render();computeUseControl.render();
   if (!row) return;
   $('detail-title').textContent=row.title; $('detail-id').textContent=row.id;
   $('detail-cwd').textContent=row.cwd; $('detail-model').textContent=row.model || '未记录';
+  $('history-status').textContent=encryptedHistoryLabel(row.encryptedHistory);
+  $('history-explanation').textContent=encryptedHistoryDetail(row.encryptedHistory);
+  $('rescan-history').disabled=['pending','scanning'].includes(row.encryptedHistory?.status);
   const current=identityDetail?.threadId===row.id?identityDetail:null;
   $('detail-identity').textContent=current?`${identityName(current.identityId)}${current.identityId&&!current.verified?(current.status==='unloaded'?'（未加载）':'（待核验）'):''}`:rowIdentity(row);
   const pending=current?.queue?.pending&&!current.queue.errorCode;
@@ -140,7 +149,9 @@ function renderDetail() {
     backend_busy:'后端报告忙碌，但未提供具体原因。可检查后台终端、侧边聊天和子任务；更新后端并重启一次可显示详细原因。',
   };
   const waitingText=wait?`等待切换到 ${identityName(current.queue.desiredIdentityId)}。${reasons[wait.reason]||reasons.backend_busy}`:`正在检查并切换到 ${identityName(current?.queue?.desiredIdentityId)}`;
-  $('switch-reason').textContent=forceExecuting?'正在停止所选会话的任务、清理阻塞并核验新身份，请等待结果…':!state.runtime.connected?state.runtime.reason:pending?waitingText:current?.queue?.errorCode==='cancelled'?'已取消等待':current?.queue?.errorCode?'上次切换失败，当前身份未确认改变':current?.verified?'已生效':current?.identityId&&current?.status==='unloaded'?'已设置，打开会话后生效':'';
+  $('handoff-switch').hidden=current?.queue?.errorCode!=='encrypted_history_incompatible';
+  $('handoff-switch').disabled=handoffBusy||submitting||!state.runtime.connected;
+  $('switch-reason').textContent=forceExecuting?'正在停止所选会话的任务、清理阻塞并核验新身份，请等待结果…':!state.runtime.connected?state.runtime.reason:pending?waitingText:current?.queue?.errorCode==='cancelled'?'已取消等待':current?.queue?.errorCode==='encrypted_history_incompatible'?'切换已阻止：历史包含无法跨身份使用的密文；原始历史已保留，请使用“交接上下文并切换”':current?.queue?.errorCode?'上次切换失败，当前身份未确认改变':current?.verified?loadedIdentityStatus(current.queue?.modelRequest):current?.identityId&&current?.status==='unloaded'?'已设置，打开会话后生效':'';
   const related=$('switch-related');related.hidden=!wait?.threadId||wait.threadId===row.id;
   if(!related.hidden)related.href=`codex://threads/${wait.threadId}`;
 }
@@ -159,15 +170,25 @@ function renderRows() {
     if(!entry){
       const tr=document.createElement('tr');tr.tabIndex=0;tr.dataset.threadId=row.id;
       const title=element('div',row.title,'session-title');const first=document.createElement('td');
-      first.append(title,element('div',row.id.slice(0,18),'session-id'));
-      entry={tr,title,provider:element('td',row.provider,'provider'),identity:element('td','','unknown'),date:element('td','','date')};
+      const attachment=element('div','','session-id');
+      const encryption=element('div','','encryption-badge');
+      first.append(title,element('div',row.id.slice(0,18),'session-id'),attachment,encryption);
+      entry={tr,title,attachment,encryption,provider:element('td',row.provider,'provider'),identity:element('td','','unknown'),date:element('td','','date')};
       tr.append(first,entry.provider,entry.identity,entry.date);
       const id=row.id;
-      const choose=()=>{selected=id;identityDetail=null;browserControl.reset();toolsControl.reset();clearTimeout(identityPollTimer);renderRows();renderDetail();void loadIdentity();};
+      const choose=()=>{selected=id;identityDetail=null;browserControl.reset();toolsControl.reset();computeUseControl.reset();clearTimeout(identityPollTimer);renderRows();renderDetail();void loadIdentity();};
       tr.addEventListener('click',choose);tr.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();choose();}});
       rowCache.set(id,entry);
     }
+    const parent=row.attachedToThreadId?state.sessions.find(x=>x.id===row.attachedToThreadId):null;
+    const attachmentLabel=row.attachedToThreadId?`侧聊 · 主聊天：${parent?.title||row.attachedToThreadId}`:'';
+    if(entry.attachment.textContent!==attachmentLabel)entry.attachment.textContent=attachmentLabel;
+    entry.attachment.hidden=!row.attachedToThreadId;
     const name=rowIdentity(row);
+    const encryptionLabel=encryptedHistoryLabel(row.encryptedHistory);
+    if(entry.encryption.textContent!==encryptionLabel)entry.encryption.textContent=encryptionLabel;
+    entry.encryption.classList.toggle('opaque',Boolean(row.encryptedHistory?.counts?.compaction));
+    entry.encryption.title=encryptedHistoryDetail(row.encryptedHistory);
     if(entry.title.textContent!==row.title)entry.title.textContent=row.title;
     if(entry.provider.textContent!==row.provider)entry.provider.textContent=row.provider;
     if(entry.identity.textContent!==name)entry.identity.textContent=name;
@@ -271,6 +292,14 @@ async function mutate(cancel=false){
   finally{submitting=false;renderDetail();}
 }
 $('identity').addEventListener('change',renderDetail);$('switch').addEventListener('click',()=>mutate());$('cancel-switch').addEventListener('click',()=>mutate(true));
+$('rescan-history').addEventListener('click',async()=>{
+  const id=selected;if(!id)return;$('rescan-history').disabled=true;
+  try{
+    const response=await apiFetch('/api/encrypted-history/rescan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({threadId:id})});
+    const value=await response.json();if(!response.ok)throw new Error(value.error);
+    const row=state?.sessions.find(s=>s.id===id);if(row)row.encryptedHistory=value;renderRows();renderDetail();
+  }catch(error){$('error').textContent=error.message;$('error').hidden=false;if(selected===id)$('rescan-history').disabled=false;}
+});
 $('force-switch').addEventListener('click',()=>offerForceSwitch(identityDetail,true));
 $('refresh-usage').addEventListener('click',()=>refreshUsage(true));
 let apiAdding=false;
@@ -292,3 +321,22 @@ $('search').addEventListener('input',renderRows); $('provider').addEventListener
 setInterval(()=>{if(!document.hidden)void refresh();},5000);refresh();
 document.addEventListener('visibilitychange',()=>{clearTimeout(identityPollTimer);clearTimeout(usageTimer);if(!document.hidden){usageNextAt=0;void refresh();}});
 addEventListener('hashchange',()=>{acceptAccess();void refresh();});
+
+$('handoff-switch').addEventListener('click',async()=>{
+  const id=selected,q=identityDetail?.queue;
+  if(handoffBusy||!id||q?.errorCode!=='encrypted_history_incompatible')return;
+  handoffBusy=true;renderDetail();
+  const post=async(action,body)=>{const r=await apiFetch('/api/context-handoff/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const v=await r.json();if(!r.ok)throw new Error(v.error);return v;};
+  try{
+    const prepared=await post('prepare',{threadId:id,expectedDesiredRevision:q.desiredRevision});if(selected!==id)return;
+    $('handoff-description').textContent=`切换到 ${identityName(prepared.identityId)}。${prepared.tailOnly?'仅扫描末尾 8 MiB，较早历史未读取；本次扫描':'草稿'}摘取 ${prepared.includedMessages} / ${prepared.visibleMessages} 条可见消息，替代 ${prepared.opaqueCompactions} 条不可读取的压缩记录。`;
+    $('handoff-summary').value=prepared.summary;
+    const dialog=$('handoff-dialog');dialog.returnValue='cancel';dialog.showModal();
+    await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+    if(dialog.returnValue!=='confirm'||selected!==id)return;
+    const summary=$('handoff-summary').value;if(new TextEncoder().encode(summary).length>32768)throw new Error('交接内容超过 32768 字节，请精简后重试。');
+    await post('confirm',{threadId:id,confirmation:prepared.confirmation,summary});
+    await loadIdentity();
+  }catch(error){if(selected===id){$('error').textContent=error.message;$('error').hidden=false;}}
+  finally{$('handoff-summary').value='';handoffBusy=false;renderDetail();}
+});

@@ -1,5 +1,11 @@
 # Building On Windows
 
+The encrypted-history candidate in patch 0011 is built, tested and deployed on
+Apricity, including a real official -> NoeMatrix -> official conversation.
+See [ENCRYPTED-HISTORY.md](ENCRYPTED-HISTORY.md) for its request policy, evidence
+and remaining general-release checks. Older release verification below predates
+this candidate; the patch manifest still distinguishes it from a general release.
+
 Prerequisites: Git, Node.js 24+, Rust 1.95.0 MSVC toolchain, Visual Studio C++ build tools, Windows .NET Framework C# compiler, and an installed Windows Codex Desktop. Builds may require substantial disk space and time.
 
 ## Patched Backend
@@ -101,3 +107,32 @@ an isolated installation, and proves both rollback and a successful small update
 The Node runtime is hard-linked inside that same-volume fixture to limit disk use.
 The native runner accepts optional case names after its two positional arguments
 when retrying a failed fixture. Keep original failed reports alongside reruns.
+
+## Persistent side chats (2026-11-17 candidate)
+
+Patch 0015 backports the Desktop `attachToSource`, `attachedToThreadId`, and
+`includeAttachedThreads` contract. Attached forks remain durable independent
+chats, but ordinary `thread/list` hides them. They inherit an identity once;
+switching a parent does not switch its side chats. Parent deletion is rejected
+while attached children remain.
+
+Older state databases use a separate `identity_attached_threads` table. The
+backport does not consume official migration numbers or pre-create official
+columns. Existing official `attached_thread_parent_id` relations are read, and
+new attachments are mirrored into that column when it already exists.
+
+A paired payload may declare `attachedThreadsRevision: 1` in its manifest.
+Installation derives its capability flag from that payload. The launch preflight
+then verifies actual attachment behavior using an isolated temporary home,
+synthetic credentials, and loopback model responses. A newer reported CLI version
+alone is not proof that this behavior works.
+
+```powershell
+node test/attached-side-chat-native-smoke.mjs <paired-backend.exe>
+```
+
+This verifies list visibility, empty side chats, pagination, searches, independent
+identities, restart continuity, parent deletion protection, and coexistence with
+the official attachment column. It does not prove support for every newer
+Desktop protocol feature. The user's existing chats are not automatically
+reclassified from `forked_from_id`, since ordinary forks use that field too.

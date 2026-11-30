@@ -46,6 +46,13 @@ test('ready catalog does not wait for helper teardown; refresh remains serialize
   assert.deepEqual(await refreshing,[{model:'fixture'}]);assert.notEqual(catalog.client,first);
 });
 
+test('slow catalog refresh cannot delay a caller beyond its foreground budget',async()=>{
+  const catalog=new InstalledModelCatalog(process.execPath,[],tmpdir());
+  let finish;catalog.get=()=>new Promise(resolve=>{finish=resolve;});
+  const start=performance.now();assert.equal(await catalog.getWithin(25),null);
+  assert.ok(performance.now()-start<300);finish([{model:'late'}]);catalog.close();
+});
+
 for(const mode of ['available','unavailable','native-denied'])test(`bridge catalog compatibility: ${mode}`,async t=>{
   const available=mode!=='unavailable';
   const directory=await mkdtemp(join(tmpdir(),'identity-catalog-'));

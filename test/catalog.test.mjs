@@ -69,3 +69,20 @@ test('saved bindings are visible offline without claiming a live identity was ve
   assert.equal(state.sessions[0].identityRevision,2);assert.equal(state.runtime.connected,false);
   assert.doesNotMatch(JSON.stringify(state),/DO-NOT-EXPOSE/);
 });
+
+
+test('side-chat ownership is read from backport and official storage without inferring from fork ancestry',t=>{
+  const config=fixture(t),file=join(config.codexDirectory,'state_5.sqlite');
+  const db=new DatabaseSync(file);
+  db.exec("ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT; CREATE TABLE identity_attached_threads(thread_id TEXT PRIMARY KEY,parent_id TEXT); INSERT INTO threads(id,title,model_provider,model,cwd,updated_at,archived) VALUES('side-1','Side','openai','test','C:/test',2,0),('normal-fork','Fork','openai','test','C:/test',3,0); INSERT INTO identity_attached_threads VALUES('side-1','session-1');");db.close();
+  const before=readFileSync(file);
+  let state=readCatalog(config.codexDirectory,config.switcherDirectory);
+  assert.equal(state.sessions.find(x=>x.id==='side-1').attachedToThreadId,'session-1');
+  assert.equal(state.sessions.find(x=>x.id==='normal-fork').attachedToThreadId,null);
+  assert.deepEqual(readFileSync(file),before,'panel catalog must remain read-only');
+  const edit=new DatabaseSync(file);edit.exec("UPDATE threads SET attached_thread_parent_id='session-1' WHERE id='normal-fork'");edit.close();
+  state=readCatalog(config.codexDirectory,config.switcherDirectory);
+  assert.equal(state.sessions.find(x=>x.id==='normal-fork').attachedToThreadId,'session-1');
+  const conflict=new DatabaseSync(file);conflict.exec("UPDATE threads SET attached_thread_parent_id='different-parent' WHERE id='side-1'");conflict.close();
+  assert.throws(()=>readCatalog(config.codexDirectory,config.switcherDirectory),/Conflicting/);
+});

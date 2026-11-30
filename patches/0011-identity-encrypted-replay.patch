@@ -1,0 +1,605 @@
+diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs
+--- a/codex-rs/core/src/lib.rs
++++ b/codex-rs/core/src/lib.rs
+@@ -8,6 +8,7 @@
+ mod apply_patch;
+ mod apps;
+ mod client;
++pub mod identity_replay;
+ mod client_common;
+ mod model_request;
+ mod realtime_context;
+diff --git a/codex-rs/core/src/config/mod.rs b/codex-rs/core/src/config/mod.rs
+--- a/codex-rs/core/src/config/mod.rs
++++ b/codex-rs/core/src/config/mod.rs
+@@ -640,6 +640,8 @@
+     pub expected_model_identity: Option<(String, String)>,
+     /// Host-selected cache directory for an identity-scoped model catalog.
+     pub identity_model_cache_home: Option<PathBuf>,
++    /// Persisted encrypted-history boundary, applied only to outbound request copies.
++    pub identity_replay_policy: Option<crate::identity_replay::IdentityReplayPolicy>,
+ 
+     /// Default Daybreak preference for new threads and non-interactive turns.
+     pub daybreak_enabled: bool,
+@@ -4351,6 +4353,7 @@
+             model,
+             expected_model_identity: None,
+             identity_model_cache_home: None,
++            identity_replay_policy: None,
+             daybreak_enabled: cfg.daybreak.unwrap_or(false),
+             service_tier,
+             review_model,
+diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -268,6 +268,7 @@
+ pub struct ModelClient {
+     state: Arc<ModelClientState>,
+     expected_identity: Option<(String, String)>,
++    identity_replay_policy: Option<crate::identity_replay::IdentityReplayPolicy>,
+     agent_identity_policy: AgentIdentityAuthPolicy,
+     prompt_cache_key_override: Option<String>,
+     codex_responses_headers: Option<Arc<CodexResponsesHeaders>>,
+@@ -598,6 +599,7 @@
+             }),
+             agent_identity_policy,
+             expected_identity: None,
++            identity_replay_policy: None,
+             prompt_cache_key_override: None,
+             codex_responses_headers: None,
+             event_sender: None,
+@@ -612,6 +614,11 @@
+ 
+     pub(crate) fn with_executed_tool_calls(mut self, recorder: ExecutedToolCalls) -> Self {
+         self.executed_tool_calls = Some(recorder);
++        self
++    }
++
++    pub(crate) fn with_identity_replay_policy(mut self, policy: Option<crate::identity_replay::IdentityReplayPolicy>) -> Self {
++        self.identity_replay_policy = policy;
+         self
+     }
+ 
+@@ -983,6 +990,9 @@
+         include_internal: bool,
+     ) -> Result<ResponsesApiRequest> {
+         let mut input = prompt.get_formatted_input_for_request(model_info);
++        if let Some(policy) = &self.identity_replay_policy {
++            policy.apply(&mut input).map_err(CodexErr::Fatal)?;
++        }
+         if !self.reasoning_effort_override_enabled(model_info) {
+             // Unsupported models and disabled overrides must also accept saved history.
+             // Filter only the request copy; persisted history remains unchanged.
+diff --git a/codex-rs/core/src/session/session.rs b/codex-rs/core/src/session/session.rs
+--- a/codex-rs/core/src/session/session.rs
++++ b/codex-rs/core/src/session/session.rs
+@@ -1784,6 +1784,7 @@
+                 )
+                 .with_executed_tool_calls(executed_tool_calls.clone())
+                 .with_expected_identity(config.expected_model_identity.clone())
++                .with_identity_replay_policy(config.identity_replay_policy.clone())
+                 .with_restored_history(matches!(
+                     &initial_history,
+                     InitialHistory::Resumed(_) | InitialHistory::Forked(_)
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -1996,6 +1996,7 @@
+                 parent.session.services.model_client.expected_identity();
+             options.config.identity_model_cache_home =
+                 parent.config().await.identity_model_cache_home.clone();
++            options.config.identity_replay_policy = parent.config().await.identity_replay_policy.clone();
+         }
+         let forked = matches!(options.initial_history, InitialHistory::Forked(_));
+         let mut request =
+diff --git a/codex-rs/app-server/src/request_processors/thread_identity.rs b/codex-rs/app-server/src/request_processors/thread_identity.rs
+--- a/codex-rs/app-server/src/request_processors/thread_identity.rs
++++ b/codex-rs/app-server/src/request_processors/thread_identity.rs
+@@ -33,6 +33,10 @@
+     pub revision: u32,
+     #[serde(default)]
+     pub parent_thread_id: Option<ThreadId>,
++    // Keep binding JSON readable by earlier backends. The optional policy lives
++    // in a revision-scoped sidecar committed before the binding pointer.
++    #[serde(skip)]
++    pub replay_policy: Option<codex_core::identity_replay::IdentityReplayPolicy>,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -109,9 +113,15 @@
+             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+             Err(_) => return Err(internal_error("cannot read identity binding")),
+         };
+-        let binding: IdentityBinding = serde_json::from_slice(&bytes)
++        let mut binding: IdentityBinding = serde_json::from_slice(&bytes)
+             .map_err(|_| internal_error("invalid identity binding"))?;
+         validate_identity_id(&binding.identity_id)?;
++        let policy_path = self.identity_directory().join("replay").join(format!("{id}.{}.{}.json", binding.identity_id, binding.revision));
++        match tokio::fs::read(policy_path).await {
++            Ok(bytes) => binding.replay_policy = Some(serde_json::from_slice(&bytes).map_err(|_| internal_error("invalid encrypted history replay policy"))?),
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
++            Err(_) => return Err(internal_error("cannot read encrypted history replay policy")),
++        }
+         Ok(Some(binding))
+     }
+ 
+@@ -132,16 +142,27 @@
+                 Err(_) => Err(internal_error("cannot restore unbound identity")),
+             };
+         };
+-        let temporary = directory.join(format!("{id}.{}.tmp", uuid::Uuid::new_v4()));
++        if let Some(policy) = &binding.replay_policy {
++            let policy_directory = self.identity_directory().join("replay");
++            tokio::fs::create_dir_all(&policy_directory).await.map_err(|_| internal_error("cannot create encrypted history replay directory"))?;
++            let policy_destination = policy_directory.join(format!("{id}.{}.{}.json", binding.identity_id, binding.revision));
++            let bytes = serde_json::to_vec(policy).map_err(|_| internal_error("cannot encode encrypted history replay policy"))?;
++            Self::save_identity_json(&policy_directory, &policy_destination, &bytes).await?;
++        }
+         let bytes = serde_json::to_vec(binding)
+             .map_err(|_| internal_error("cannot encode identity binding"))?;
++        Self::save_identity_json(&directory, &destination, &bytes).await
++    }
++
++    async fn save_identity_json(directory: &std::path::Path, destination: &std::path::Path, bytes: &[u8]) -> Result<(), JSONRPCErrorError> {
++        let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+         let result = async {
+             let mut file = tokio::fs::OpenOptions::new()
+                 .write(true)
+                 .create_new(true)
+                 .open(&temporary)
+                 .await?;
+-            file.write_all(&bytes).await?;
++            file.write_all(bytes).await?;
+             file.sync_all().await?;
+             drop(file);
+             tokio::fs::rename(&temporary, destination).await
+@@ -340,13 +361,30 @@
+                     "identity selection requires an unarchived root thread",
+                 ));
+             }
++            // Paginated storage does not guarantee a full-history read. Use the
++            // same resumable model context as normal resume, without loading the
++            // previous (possibly missing) identity or starting any model work.
++            let (initial_history, stored) = self.load_resume_initial_history_from_stored_thread(stored).await?;
++            let InitialHistory::Resumed(history) = initial_history else {
++                return Err(invalid_request("cannot inspect saved encrypted context; identity unchanged"));
++            };
+             let mut current = self.config.as_ref().clone();
+             current.cwd = AbsolutePathBuf::from_absolute_path(&stored.cwd)
+                 .map_err(|_| invalid_request("invalid stored working directory"))?;
+-            current.model = stored.model;
++            current.model = stored.model.clone();
+             drop(_permit);
+-            self.prepare_identity_runtime(&current, &params.identity_id)
+-                .await?;
++            let (prepared, _) = self.prepare_identity_runtime(&current, &params.identity_id).await?;
++            let items: Vec<_> = history.history.iter().flat_map(|item| match item {
++                RolloutItem::ResponseItem(item) => vec![&**item],
++                RolloutItem::Compacted(item) => item.replacement_history.as_ref().map(|items| items.iter().map(|item| &**item).collect()).unwrap_or_default(),
++                _ => Vec::new(),
++            }).collect();
++            let replay_policy = codex_core::identity_replay::IdentityReplayPolicy::switch(
++                previous.as_ref().and_then(|b| b.replay_policy.as_ref()),
++                codex_core::identity_replay::IdentityReplayPolicy::scope(&params.identity_id, &prepared.model_provider_id, &prepared.expected_model_identity),
++                items.iter().copied(),
++            ).map_err(invalid_request)?;
++            replay_policy.apply(&mut items.iter().map(|item| (*item).clone()).collect()).map_err(invalid_request)?;
+             let _permit = self.acquire_thread_list_state_permit().await?;
+             if self.thread_manager.get_thread(requested_id).await.is_ok()
+                 || self.load_identity_binding(requested_id).await? != previous
+@@ -362,6 +400,7 @@
+                     .checked_add(1)
+                     .ok_or_else(|| invalid_request("identity revision exhausted"))?,
+                 parent_thread_id: None,
++                replay_policy: Some(replay_policy),
+             };
+             self.save_identity_binding(requested_id, Some(&binding))
+                 .await?;
+@@ -485,6 +524,14 @@
+             }
+         }
+         next.auth_manager = manager;
++        let history = thread.conversation_history_snapshot().await;
++        let replay_policy = codex_core::identity_replay::IdentityReplayPolicy::switch(
++            previous.as_ref().and_then(|b| b.replay_policy.as_ref()),
++            codex_core::identity_replay::IdentityReplayPolicy::scope(&params.identity_id, &next.config.model_provider_id, &next.config.expected_model_identity),
++            history.items(),
++        ).map_err(invalid_request)?;
++        replay_policy.apply(&mut history.items().cloned().collect()).map_err(invalid_request)?;
++        next.config.identity_replay_policy = Some(replay_policy.clone());
+         let binding = IdentityBinding {
+             identity_id: params.identity_id,
+             revision: params
+@@ -492,6 +539,7 @@
+                 .checked_add(1)
+                 .ok_or_else(|| invalid_request("identity revision exhausted"))?,
+             parent_thread_id: None,
++            replay_policy: Some(replay_policy),
+         };
+         self.thread_store
+             .persist_thread(id, PersistContext::Standard)
+@@ -622,7 +670,15 @@
+         }
+         // Reject an invalid target before interrupting any work.
+         let config = thread.config().await;
+-        let _prepared = self.prepare_identity_runtime(config.as_ref(), &params.identity_id).await?;
++        let (prepared, _) = self.prepare_identity_runtime(config.as_ref(), &params.identity_id).await?;
++        let previous = self.load_identity_binding(id).await?;
++        let history = thread.conversation_history_snapshot().await;
++        let replay_policy = codex_core::identity_replay::IdentityReplayPolicy::switch(
++            previous.as_ref().and_then(|b| b.replay_policy.as_ref()),
++            codex_core::identity_replay::IdentityReplayPolicy::scope(&params.identity_id, &prepared.model_provider_id, &prepared.expected_model_identity),
++            history.items(),
++        ).map_err(invalid_request)?;
++        replay_policy.apply(&mut history.items().cloned().collect()).map_err(invalid_request)?;
+         let deadline = std::time::Instant::now() + Duration::from_secs(90);
+         for _ in 0..32 {
+             if std::time::Instant::now() >= deadline { break; }
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -4237,6 +4237,7 @@
+                 .prepare_identity_runtime(&config, &binding.identity_id)
+                 .await?;
+             config = identity_config;
++            config.identity_replay_policy = binding.replay_policy.clone();
+             Some(manager)
+         } else {
+             None
+@@ -5464,6 +5465,7 @@
+                 .prepare_identity_runtime(&options.config, &binding.identity_id)
+                 .await?;
+             options.config = config;
++            options.config.identity_replay_policy = binding.replay_policy.clone();
+             options.identity_auth_manager = Some(manager);
+         }
+         let goals_enabled = options.config.features.enabled(Feature::Goals);
+@@ -5547,6 +5549,7 @@
+         };
+         let fork_identity = inherited_identity.map(|source| thread_identity::IdentityBinding {
+             identity_id: source.identity_id,
++            replay_policy: source.replay_policy,
+             revision: 1,
+             // Temporary metadata jobs inherit an identity snapshot, not a durable
+             // side-chat relationship that could later create a binding on disk.
+diff --git a/codex-rs/protocol/Cargo.toml b/codex-rs/protocol/Cargo.toml
+--- a/codex-rs/protocol/Cargo.toml
++++ b/codex-rs/protocol/Cargo.toml
+@@ -57,6 +57,7 @@
+ seccompiler = { workspace = true }
+ 
+ [dev-dependencies]
++uuid = { workspace = true, features = ["v5"] }
+ anyhow = { workspace = true }
+ pretty_assertions = { workspace = true }
+ tempfile = { workspace = true }
+diff --git a/codex-rs/core/src/identity_replay.rs b/codex-rs/core/src/identity_replay.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/identity_replay.rs
+@@ -0,0 +1,316 @@
++//! Request-only replay boundaries. Ciphertext is opaque: never rewrite its ID or payload.
++use std::collections::BTreeMap;
++
++use codex_protocol::models::ContentItem;
++use codex_protocol::models::ReasoningItemReasoningSummary;
++use codex_protocol::models::ResponseItem;
++use serde::Deserialize;
++use serde::Serialize;
++use uuid::Uuid;
++
++#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct IdentityReplayPolicy {
++    scope: String,
++    origins: BTreeMap<String, CipherOrigin>,
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++struct CipherOrigin {
++    scope: Option<String>,
++    item_id: Option<String>,
++    item_type: String,
++}
++
++impl IdentityReplayPolicy {
++    /// Profiles are conservative trust boundaries; aliases are not assumed interchangeable.
++    pub fn scope(identity: &str, provider: &str, account: &Option<(String, String)>) -> String {
++        Uuid::new_v5(
++            &Uuid::NAMESPACE_OID,
++            format!("{identity}\0{provider}\0{account:?}").as_bytes(),
++        )
++        .to_string()
++    }
++
++    pub fn switch<'a>(
++        previous: Option<&Self>,
++        target: String,
++        items: impl Iterator<Item = &'a ResponseItem>,
++    ) -> Result<Self, String> {
++        let mut policy = previous.cloned().unwrap_or_default();
++        for item in items {
++            for cipher in fingerprints(item)? {
++                let origin = CipherOrigin {
++                    scope: previous.map(|p| p.scope.clone()),
++                    item_id: item.id().map(ToString::to_string),
++                    item_type: item.item_type().to_string(),
++                };
++                if let Some(existing) = policy.origins.get(&cipher) {
++                    if existing.item_id != origin.item_id || existing.item_type != origin.item_type
++                    {
++                        return Err("encrypted_history_item_mismatch: ciphertext has conflicting item IDs; original history was preserved".into());
++                    }
++                } else {
++                    policy.origins.insert(cipher, origin);
++                }
++            }
++        }
++        policy.scope = target;
++        Ok(policy)
++    }
++
++    /// Call only on the outbound request copy. Returning an error never changes `items`.
++    pub fn apply(&self, items: &mut Vec<ResponseItem>) -> Result<(), String> {
++        let mut result = Vec::with_capacity(items.len());
++        for original in items.iter() {
++            let mut incompatible = false;
++            for cipher in fingerprints(original)? {
++                if let Some(origin) = self.origins.get(&cipher) {
++                    if origin.item_id != original.id().map(ToString::to_string)
++                        || origin.item_type != original.item_type()
++                    {
++                        return Err("encrypted_history_item_mismatch: ciphertext item ID changed; original history was preserved".into());
++                    }
++                    incompatible |= origin.scope.as_ref() != Some(&self.scope);
++                }
++            }
++            if !incompatible {
++                result.push(original.clone());
++                continue;
++            }
++            match original {
++                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => {
++                    return Err("encrypted_history_requires_handoff: an opaque compaction belongs to another or unknown identity; create a visible context handoff before switching; original history was preserved".into());
++                }
++                ResponseItem::Reasoning { summary, .. } => {
++                    // Only the user-visible summary can cross the boundary, never raw reasoning.
++                    let text = summary
++                        .iter()
++                        .map(|ReasoningItemReasoningSummary::SummaryText { text }| text.as_str())
++                        .collect::<Vec<_>>()
++                        .join("\n");
++                    if !text.is_empty() {
++                        result.push(ResponseItem::Message {
++                            id: None,
++                            encrypted_content: None,
++                            status: None,
++                            role: "assistant".into(),
++                            content: vec![ContentItem::OutputText {
++                                text,
++                                annotations: None,
++                                logprobs: None,
++                            }],
++                            phase: None,
++                            internal_chat_message_metadata_passthrough: None,
++                        });
++                    }
++                }
++                _ => {
++                    if let ResponseItem::FunctionCall {
++                        arguments,
++                        encrypted_function_args: Some(_),
++                        ..
++                    } = original
++                    {
++                        if arguments.trim().is_empty() {
++                            return Err("encrypted_history_requires_handoff: tool arguments have no visible fallback; original history was preserved".into());
++                        }
++                    }
++                    let mut item = original.clone();
++                    item.clear_encrypted_content();
++                    item.clear_internal_chat_message_metadata_passthrough();
++                    if let ResponseItem::FunctionCall {
++                        encrypted_function_args,
++                        ..
++                    } = &mut item
++                    {
++                        *encrypted_function_args = None;
++                    }
++                    result.push(item);
++                }
++            }
++        }
++        *items = result;
++        Ok(())
++    }
++}
++
++fn fingerprints(item: &ResponseItem) -> Result<Vec<String>, String> {
++    let encrypted = match item {
++        ResponseItem::Message {
++            encrypted_content, ..
++        }
++        | ResponseItem::Reasoning {
++            encrypted_content, ..
++        }
++        | ResponseItem::LocalShellCall {
++            encrypted_content, ..
++        }
++        | ResponseItem::FunctionCall {
++            encrypted_content, ..
++        }
++        | ResponseItem::ToolSearchCall {
++            encrypted_content, ..
++        }
++        | ResponseItem::CustomToolCall {
++            encrypted_content, ..
++        }
++        | ResponseItem::WebSearchCall {
++            encrypted_content, ..
++        }
++        | ResponseItem::ImageGenerationCall {
++            encrypted_content, ..
++        }
++        | ResponseItem::ContextCompaction {
++            encrypted_content, ..
++        } => encrypted_content.as_deref(),
++        ResponseItem::Compaction {
++            encrypted_content, ..
++        } => Some(encrypted_content.as_str()),
++        _ => None,
++    };
++    let args = match item {
++        ResponseItem::FunctionCall {
++            encrypted_function_args: Some(args),
++            ..
++        } => args.as_slice(),
++        _ => &[],
++    };
++    Ok(encrypted
++        .into_iter()
++        .chain(args.iter().map(String::as_str))
++        .filter(|s| !s.is_empty())
++        .map(|cipher| Uuid::new_v5(&Uuid::NAMESPACE_OID, cipher.as_bytes()).to_string())
++        .collect())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn item(value: serde_json::Value) -> ResponseItem {
++        serde_json::from_value(value).unwrap()
++    }
++    fn reasoning() -> ResponseItem {
++        item(
++            json!({"type":"reasoning","id":"rs_original","summary":[{"type":"summary_text","text":"Visible summary"}],"encrypted_content":"opaque","content":[{"type":"reasoning_text","text":"private reasoning"}]}),
++        )
++    }
++
++    #[test]
++    fn unknown_cipher_uses_visible_summary_without_editing_history() {
++        let original = vec![reasoning()];
++        let policy = IdentityReplayPolicy::switch(None, "b".into(), original.iter()).unwrap();
++        let mut request = original.clone();
++        policy.apply(&mut request).unwrap();
++        let wire = serde_json::to_string(&request).unwrap();
++        assert!(wire.contains("Visible summary"));
++        assert!(!wire.contains("opaque"));
++        assert!(!wire.contains("private reasoning"));
++        assert_eq!(original, vec![reasoning()]);
++    }
++
++    #[test]
++    fn return_to_known_origin_restores_exact_cipher_and_id() {
++        let initial = IdentityReplayPolicy {
++            scope: "a".into(),
++            ..Default::default()
++        };
++        let original = vec![reasoning()];
++        let b = IdentityReplayPolicy::switch(Some(&initial), "b".into(), original.iter()).unwrap();
++        let a = IdentityReplayPolicy::switch(Some(&b), "a".into(), original.iter()).unwrap();
++        let restored: IdentityReplayPolicy =
++            serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
++        let mut request = original.clone();
++        restored.apply(&mut request).unwrap();
++        assert_eq!(request, original);
++    }
++
++    #[test]
++    fn compaction_blocks_atomically_instead_of_dropping_context() {
++        let original = vec![
++            reasoning(),
++            item(json!({"type":"compaction","encrypted_content":"compressed"})),
++        ];
++        let policy = IdentityReplayPolicy::switch(None, "b".into(), original.iter()).unwrap();
++        let mut request = original.clone();
++        assert!(
++            policy
++                .apply(&mut request)
++                .unwrap_err()
++                .starts_with("encrypted_history_requires_handoff")
++        );
++        assert_eq!(request, original);
++    }
++
++    #[test]
++    fn conflicting_cipher_ids_are_rejected() {
++        let original = vec![reasoning()];
++        let policy = IdentityReplayPolicy::switch(None, "b".into(), original.iter()).unwrap();
++        let mut changed = original.clone();
++        changed[0].set_id(Some(codex_protocol::ResponseItemId::from_server(
++            "rs_wrong".into(),
++        )));
++        assert!(
++            policy
++                .apply(&mut changed)
++                .unwrap_err()
++                .starts_with("encrypted_history_item_mismatch")
++        );
++    }
++
++    #[test]
++    fn preserves_tool_pairing_and_new_identity_cipher() {
++        let call = item(
++            json!({"type":"function_call","id":"fc_original","name":"read","call_id":"call_original","arguments":"{}","encrypted_content":"old_call","encrypted_function_args":["old_args"]}),
++        );
++        let output = item(
++            json!({"type":"function_call_output","call_id":"call_original","output":"result"}),
++        );
++        let mut new = reasoning();
++        if let ResponseItem::Reasoning {
++            encrypted_content, ..
++        } = &mut new
++        {
++            *encrypted_content = Some("new_identity_cipher".into());
++        }
++        let policy = IdentityReplayPolicy::switch(None, "b".into(), [&call].into_iter()).unwrap();
++        let mut request = vec![call, output.clone(), new.clone()];
++        policy.apply(&mut request).unwrap();
++        assert_eq!(request[1], output);
++        assert_eq!(request[2], new);
++        let wire = serde_json::to_value(&request[0]).unwrap();
++        assert_eq!(wire["call_id"], "call_original");
++        assert_eq!(wire["id"], "fc_original");
++        assert!(wire.get("encrypted_function_args").is_none());
++    }
++
++    #[test]
++    fn encrypted_only_arguments_cannot_be_silently_removed() {
++        let original = vec![item(
++            json!({"type":"function_call","name":"read","call_id":"call","arguments":"","encrypted_function_args":["args_only"]}),
++        )];
++        let policy = IdentityReplayPolicy::switch(None, "b".into(), original.iter()).unwrap();
++        let mut request = original.clone();
++        assert!(
++            policy
++                .apply(&mut request)
++                .unwrap_err()
++                .starts_with("encrypted_history_requires_handoff")
++        );
++        assert_eq!(request, original);
++    }
++
++    #[test]
++    fn scope_is_stable_and_distinguishes_accounts_and_providers() {
++        let scope = IdentityReplayPolicy::scope("a", "provider", &None);
++        assert_eq!(scope, IdentityReplayPolicy::scope("a", "provider", &None));
++        assert_ne!(scope, IdentityReplayPolicy::scope("a", "other", &None));
++        assert_ne!(
++            scope,
++            IdentityReplayPolicy::scope("a", "provider", &Some(("account".into(), "user".into())))
++        );
++    }
++}
+diff --git a/codex-rs/protocol/tests/identity_replay_boundary.rs b/codex-rs/protocol/tests/identity_replay_boundary.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/protocol/tests/identity_replay_boundary.rs
+@@ -0,0 +1,4 @@
++// Exercise the production replay policy against the real wire types without
++// linking the entire desktop runtime or making any network/model requests.
++#[path = "../../core/src/identity_replay.rs"]
++mod identity_replay;

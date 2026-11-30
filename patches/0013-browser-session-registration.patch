@@ -1,0 +1,157 @@
+diff --git a/codex-rs/app-server-protocol/src/protocol/common.rs b/codex-rs/app-server-protocol/src/protocol/common.rs
+--- a/codex-rs/app-server-protocol/src/protocol/common.rs
++++ b/codex-rs/app-server-protocol/src/protocol/common.rs
+@@ -773,6 +773,11 @@
+         params: v2::ThreadIdentityReadParams,
+         serialization: thread_id(params.thread_id),
+         response: v2::ThreadBrowserReloadResponse,
++    },
++    ThreadBrowserRegister => "thread/browser/register" {
++        params: v2::ThreadIdentityReadParams,
++        serialization: thread_id(params.thread_id),
++        response: v2::ThreadBrowserRegisterResponse,
+     },
+     ThreadIdentityRead => "thread/identity/read" {
+         params: v2::ThreadIdentityReadParams,
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -2237,3 +2237,8 @@
+ #[serde(transparent)]
+ #[ts(export_to = "v2/")]
+ pub struct ThreadBrowserReloadResponse(pub ThreadBrowserResponse);
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
++#[serde(transparent)]
++#[ts(export_to = "v2/")]
++pub struct ThreadBrowserRegisterResponse(pub ThreadBrowserResponse);
+diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -1478,6 +1478,9 @@
+             ClientRequest::ThreadBrowserReload { params, .. } => self
+                 .thread_processor.thread_browser(params, true).await
+                 .map(|response| Some(codex_app_server_protocol::ThreadBrowserReloadResponse(response).into())),
++            ClientRequest::ThreadBrowserRegister { params, .. } => self
++                .thread_processor.thread_browser_register(params).await
++                .map(|response| Some(codex_app_server_protocol::ThreadBrowserRegisterResponse(response).into())),
+             ClientRequest::ThreadIdentityRead { params, .. } => self
+                 .thread_processor
+                 .thread_identity_read(params)
+diff --git a/codex-rs/app-server/src/request_processors/thread_identity.rs b/codex-rs/app-server/src/request_processors/thread_identity.rs
+--- a/codex-rs/app-server/src/request_processors/thread_identity.rs
++++ b/codex-rs/app-server/src/request_processors/thread_identity.rs
+@@ -720,7 +720,7 @@
+     // Remove only the exact Desktop transient fallback. Explicit user/server
+     // disables and managed requirements stay authoritative. No grants or private
+     // browser pipe values are manufactured or copied from another chat.
+-    async fn browser_repair_config(&self, current: &Config) -> Result<Option<Config>, JSONRPCErrorError> {
++    async fn browser_repair_config(&self, current: &Config, reset_registration: bool) -> Result<Option<Config>, JSONRPCErrorError> {
+         let mut changed = false;
+         let layers = current.config_layer_stack.all_layers_low_to_high().map(|layer| {
+             if !matches!(layer.name, codex_config::ConfigLayerSource::SessionFlags) || layer.disabled_reason.is_some() {
+@@ -733,7 +733,16 @@
+                         && server.get("command").and_then(toml::Value::as_str).is_some_and(|command|
+                             command.replace('\\', "/").rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case("ChatGPT.exe")))
+                 });
+-                if fallback { servers.remove("cua_repl"); changed = true; }
++                let previous_registration = reset_registration && servers.get("cua_repl").and_then(toml::Value::as_table).is_some_and(|server| {
++                    server.get("enabled").and_then(toml::Value::as_bool) != Some(false)
++                        && server.get("command").and_then(toml::Value::as_str).is_some_and(|command| {
++                            let path = command.replace('\\', "/").to_ascii_lowercase();
++                            path.contains("/openai/codex/runtimes/cua_node/") && path.ends_with("/bin/node.exe")
++                        })
++                        && server.get("args").and_then(toml::Value::as_array).is_some_and(|args|
++                            args.iter().filter_map(toml::Value::as_str).any(|arg| arg.replace('\\', "/").ends_with("/@oai/cua-repl/bin/cua-repl.mjs")))
++                });
++                if fallback || previous_registration { servers.remove("cua_repl"); changed = true; }
+             }
+             codex_config::ConfigLayerEntry::new(layer.name.clone(), value)
+         }).collect();
+@@ -751,6 +760,18 @@
+         &self,
+         params: ThreadIdentityReadParams,
+         reload: bool,
++    ) -> Result<codex_app_server_protocol::ThreadBrowserResponse, JSONRPCErrorError> {
++        self.thread_browser_action(params, reload, false).await
++    }
++
++    pub(crate) async fn thread_browser_register(
++        &self, params: ThreadIdentityReadParams,
++    ) -> Result<codex_app_server_protocol::ThreadBrowserResponse, JSONRPCErrorError> {
++        self.thread_browser_action(params, true, true).await
++    }
++
++    async fn thread_browser_action(
++        &self, params: ThreadIdentityReadParams, reload: bool, register: bool,
+     ) -> Result<codex_app_server_protocol::ThreadBrowserResponse, JSONRPCErrorError> {
+         let id = ThreadId::from_string(&params.thread_id)
+             .map_err(|_| invalid_params("invalid thread ID"))?;
+@@ -772,7 +793,7 @@
+                 let mut repaired = None;
+                 status = if let Some(cua) = servers.get("cua_repl") {
+                     if supports_browser(cua) { "ready" } else if !cua.enabled {
+-                        if let Some(next) = self.browser_repair_config(&config).await? {
++                        if let Some(next) = self.browser_repair_config(&config, false).await? {
+                             let (projected, _) = thread.runtime_mcp_config_and_context(&next).await;
+                             if codex_mcp::configured_mcp_servers(&projected).get("cua_repl").is_some_and(&supports_browser) {
+                                 repaired = Some(next); "repairable"
+@@ -781,11 +802,48 @@
+                     } else { "unconfigured" }
+                 } else if servers.get("node_repl").is_some_and(&supports_browser) { "ready" } else { "unconfigured" };
+                 if reload && (status == "ready" || status == "repairable") {
+-                    let next = match repaired {
++                    if register && repaired.is_none() {
++                        repaired = self.browser_repair_config(&config, true).await?;
++                    }
++                    let mut next = match repaired {
+                         Some(next) => next,
+                         None => self.config_manager.load_latest_config_with_session_layers(&config.config_layer_stack, &config.cwd).await
+                             .map_err(|_| internal_error("cannot reload browser configuration"))?,
+                     };
++                    if register {
++                        // Re-register only an already enabled browser transport from the
++                        // host-resolved catalog. No new command, grant or private pipe is
++                        // manufactured, and no user/global config file is changed.
++                        let (projected, _) = thread.runtime_mcp_config_and_context(&next).await;
++                        let browser = codex_mcp::configured_mcp_servers(&projected).get("cua_repl").cloned()
++                            .filter(&supports_browser)
++                            .ok_or_else(|| invalid_request("enabled browser registration is unavailable"))?;
++                        let mut map = next.mcp_servers.get().clone();
++                        map.insert("cua_repl".to_string(), browser.clone());
++                        next.mcp_servers.set(map).map_err(|_| invalid_request("managed policy rejected browser registration"))?;
++                        let mut flags = toml::Value::Table(Default::default());
++                        for layer in next.config_layer_stack.layers_low_to_high() {
++                            if matches!(layer.name, codex_config::ConfigLayerSource::SessionFlags) {
++                                codex_config::merge_toml_values(&mut flags, &layer.config);
++                            }
++                        }
++                        let table = flags.as_table_mut().ok_or_else(|| internal_error("invalid retained browser flags"))?;
++                        let servers = table.entry("mcp_servers".to_string()).or_insert_with(|| toml::Value::Table(Default::default()))
++                            .as_table_mut().ok_or_else(|| internal_error("invalid retained MCP configuration"))?;
++                        servers.insert("cua_repl".to_string(), toml::Value::try_from(&browser).map_err(|_| internal_error("cannot retain browser registration"))?);
++                        let mut layers = next.config_layer_stack.all_layers_low_to_high()
++                            .filter(|layer| !matches!(layer.name, codex_config::ConfigLayerSource::SessionFlags)).cloned().collect::<Vec<_>>();
++                        layers.push(codex_config::ConfigLayerEntry::new(codex_config::ConfigLayerSource::SessionFlags, flags));
++                        layers.sort_by_key(|layer| layer.name.precedence());
++                        next.config_layer_stack = codex_config::ConfigLayerStack::new(layers, next.config_layer_stack.requirements().clone(), next.config_layer_stack.requirements_toml().clone())
++                            .map_err(|_| internal_error("cannot retain browser registration layers"))?
++                            .with_cloud_config_binding(next.config_layer_stack.cloud_config_binding().cloned())
++                            .with_user_and_project_exec_policy_rules_ignored(next.config_layer_stack.ignore_user_and_project_exec_policy_rules());
++                        let (verified, _) = thread.runtime_mcp_config_and_context(&next).await;
++                        if !codex_mcp::configured_mcp_servers(&verified).get("cua_repl").is_some_and(&supports_browser) {
++                            return Err(invalid_request("effective policy rejected browser registration"));
++                        }
++                    }
+                     // Keep the publication owner fence; preserve identity, model, history,
+                     // permissions and other session-static settings in core.
+                     match thread.refresh_browser_mcp_config(config, next).await {
+@@ -799,7 +857,7 @@
+             }
+         }
+         Ok(codex_app_server_protocol::ThreadBrowserResponse {
+-            thread_id: id.to_string(), revision: 2, status: status.to_string(),
++            thread_id: id.to_string(), revision: 3, status: status.to_string(),
+         })
+     }
+ }
